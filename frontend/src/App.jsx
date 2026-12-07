@@ -1,201 +1,222 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { 
-  Camera, Upload, Layers, Info, CheckCircle2, AlertTriangle, 
-  Download, RefreshCw, Zap, Sliders, Play, Square, FileArchive, Activity
+import {
+  Camera, Info, CheckCircle2, AlertTriangle, RefreshCw, Zap,
+  Sliders, Play, Square, Activity, Cpu, Cloud, TrafficCone, ShieldAlert
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
+import { DEFAULT_CLASS_NAMES, OnnxBrowserDetector, formatClassLabel } from './utils/onnxBrowserDetector';
 
 const API_BASE = '';
 
+const SIGNAL_UI = {
+  red: {
+    label: 'RED LIGHT — STOP',
+    color: '#ef4444',
+    bg: 'rgba(239, 68, 68, 0.16)',
+    border: 'rgba(239, 68, 68, 0.55)',
+  },
+  yellow: {
+    label: 'YELLOW LIGHT — CAUTION',
+    color: '#fbbf24',
+    bg: 'rgba(251, 191, 36, 0.16)',
+    border: 'rgba(251, 191, 36, 0.55)',
+  },
+  green: {
+    label: 'GREEN LIGHT — GO',
+    color: '#22c55e',
+    bg: 'rgba(34, 197, 94, 0.16)',
+    border: 'rgba(34, 197, 94, 0.55)',
+  },
+  off: {
+    label: 'TRAFFIC LIGHT DETECTED (OFF)',
+    color: '#94a3b8',
+    bg: 'rgba(148, 163, 184, 0.14)',
+    border: 'rgba(148, 163, 184, 0.45)',
+  },
+};
+
+const SCAN_PACES = {
+  eco: { label: 'Eco (Light)', intervalMs: 250 },
+  balanced: { label: 'Balanced', intervalMs: 120 },
+  fast: { label: 'Max', intervalMs: 30 },
+};
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState('single'); // single, batch, camera, info
-  const [confidence, setConfidence] = useState(0.15);
+  const [activeTab, setActiveTab] = useState('scanner'); // scanner | info
+  const [confidence, setConfidence] = useState(0.20);
   const [modelInfo, setModelInfo] = useState(null);
 
-  // Single Image State
-  const [singleImage, setSingleImage] = useState(null);
-  const [singleResult, setSingleResult] = useState(null);
-  const [singleLoading, setSingleLoading] = useState(false);
-  const [singleError, setSingleError] = useState(null);
+  // Light scanning controls
+  const [scanEngine, setScanEngine] = useState('local'); // 'local' (Browser WASM) | 'cloud' (Light JSON API)
+  const [scanPace, setScanPace] = useState('balanced');  // 'eco' | 'balanced' | 'fast'
+  const [localModelStatus, setLocalModelStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'fallback'
 
-  // Batch Processing State
-  const [batchFiles, setBatchFiles] = useState([]);
-  const [batchResult, setBatchResult] = useState(null);
-  const [batchLoading, setBatchLoading] = useState(false);
-  const [batchError, setBatchError] = useState(null);
-
-  // Live Camera State (Defaults to 'environment' for Rear/Back camera on phones)
-  const [cameraFacingMode, setCameraFacingMode] = useState('environment'); 
+  // Live camera state (defaults to rear camera for mobile phones)
+  const [cameraFacingMode, setCameraFacingMode] = useState('environment');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState(null);
   const [cameraFps, setCameraFps] = useState(0);
   const [cameraLatency, setCameraLatency] = useState(0);
   const [cameraDetections, setCameraDetections] = useState([]);
+  const [activeSignal, setActiveSignal] = useState(null);
+
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const animFrameRef = useRef(null);
-  const isProcessingFrame = useRef(false);
+  const cloudCanvasRef = useRef(null);
+  const renderLoopRef = useRef(null);
+  const latestDetectionsRef = useRef([]);
+  const isInferringRef = useRef(false);
+  const lastInferTimeRef = useRef(0);
+  const browserDetectorRef = useRef(null);
 
-  // Fetch model metadata on load
+  // Keep refs updated so continuous render/scan loops always read current values cleanly
+  const confidenceRef = useRef(confidence);
+  const scanEngineRef = useRef(scanEngine);
+  const scanPaceRef = useRef(scanPace);
+  const classNamesRef = useRef(DEFAULT_CLASS_NAMES);
+
+  useEffect(() => { confidenceRef.current = confidence; }, [confidence]);
+  useEffect(() => { scanEngineRef.current = scanEngine; }, [scanEngine]);
+  useEffect(() => { scanPaceRef.current = scanPace; }, [scanPace]);
+
   useEffect(() => {
     fetch(`${API_BASE}/api/info`)
-      .then(res => res.json())
-      .then(data => setModelInfo(data))
-      .catch(err => console.error("Could not fetch model info:", err));
+      .then((res) => res.json())
+      .then((data) => {
+        setModelInfo(data);
+        const runtimeNames = data.active_classes || data.classes || data.supported_classes;
+        if (Array.isArray(runtimeNames) && runtimeNames.length > 0) {
+          classNamesRef.current = runtimeNames;
+        }
+      })
+      .catch((err) => console.error('Could not fetch model info:', err));
   }, []);
 
-  // Re-run single image prediction on confidence threshold change
-  useEffect(() => {
-    if (singleImage && !singleLoading) {
-      runSinglePrediction(singleImage);
+  // Pre-initialize lightweight browser ONNX engine when user uses local mode
+  const ensureBrowserDetector = async () => {
+    if (!browserDetectorRef.current) {
+      browserDetectorRef.current = new OnnxBrowserDetector();
     }
-  }, [confidence]);
+    if (browserDetectorRef.current.isReady()) {
+      setLocalModelStatus('ready');
+      return browserDetectorRef.current;
+    }
 
-  // Handle Single Image Upload
-  const handleSingleImageUpload = (file) => {
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setSingleError("Invalid file type. Please upload an image file (JPG, PNG, WEBP).");
-      return;
+    setLocalModelStatus('loading');
+    try {
+      const modelUrl = modelInfo?.model_url || '/models/best.onnx';
+      await browserDetectorRef.current.init(modelUrl);
+      setLocalModelStatus('ready');
+      return browserDetectorRef.current;
+    } catch (err) {
+      console.warn('Browser WASM init failed, switching to Light Cloud API:', err);
+      setLocalModelStatus('fallback');
+      setScanEngine('cloud');
+      scanEngineRef.current = 'cloud';
+      return null;
     }
-    setSingleError(null);
-    setSingleImage(file);
-    runSinglePrediction(file);
   };
 
-  const runSinglePrediction = async (file) => {
-    setSingleLoading(true);
-    setSingleError(null);
+  // Light Cloud API fallback frame sender (downscaled 640px max + JPEG 0.6 + JSON-only response)
+  const runCloudFrameScan = async (video) => {
+    if (!cloudCanvasRef.current) {
+      cloudCanvasRef.current = document.createElement('canvas');
+    }
+    const offscreen = cloudCanvasRef.current;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const scale = Math.min(1, 640 / Math.max(vw, vh));
+    const sw = Math.max(1, Math.round(vw * scale));
+    const sh = Math.max(1, Math.round(vh * scale));
+
+    if (offscreen.width !== sw || offscreen.height !== sh) {
+      offscreen.width = sw;
+      offscreen.height = sh;
+    }
+    const offCtx = offscreen.getContext('2d');
+    offCtx.drawImage(video, 0, 0, sw, sh);
+
+    const blob = await new Promise((resolve) => offscreen.toBlob(resolve, 'image/jpeg', 0.6));
+    if (!blob) return null;
 
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('file', blob, 'frame.jpg');
+    const t0 = performance.now();
+    const res = await fetch(
+      `${API_BASE}/api/predict/frame?confidence=${confidenceRef.current}&include_image=false`,
+      { method: 'POST', body: formData }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const roundTripMs = Math.round(performance.now() - t0);
 
-    try {
-      const res = await fetch(`${API_BASE}/api/predict?confidence=${confidence}`, {
-        method: 'POST',
-        body: formData
-      });
-      if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.detail || "Prediction failed");
-      }
-      const data = await res.json();
-      setSingleResult(data);
-      if (data.count > 0) {
-        confetti({ particleCount: 30, spread: 60, origin: { y: 0.8 } });
-      }
-    } catch (err) {
-      setSingleError(err.message);
-    } finally {
-      setSingleLoading(false);
-    }
+    // Map coordinates back from downscaled 640px frame to native video canvas space
+    const invScale = 1 / scale;
+    const mappedDetections = (data.detections || []).map((det) => ({
+      ...det,
+      bbox: [
+        Math.round(det.bbox[0] * invScale),
+        Math.round(det.bbox[1] * invScale),
+        Math.round(det.bbox[2] * invScale),
+        Math.round(det.bbox[3] * invScale),
+      ],
+    }));
+
+    return {
+      detections: mappedDetections,
+      active_signal: data.active_signal || null,
+      latency_ms: roundTripMs,
+      fps: Math.round((1000 / Math.max(roundTripMs, 1)) * 10) / 10,
+    };
   };
 
-  // Handle Batch Upload
-  const handleBatchUpload = async (e) => {
-    const files = Array.from(e.target.files);
-    if (!files.length) return;
-
-    setBatchError(null);
-    setBatchLoading(true);
-    setBatchResult(null);
-
-    const formData = new FormData();
-    files.forEach(f => {
-      if (f.name.endsWith('.zip')) {
-        formData.append('zip_file', f);
-      } else {
-        formData.append('files', f);
-      }
-    });
-
-    try {
-      const res = await fetch(`${API_BASE}/api/predict/batch?confidence=${confidence}`, {
-        method: 'POST',
-        body: formData
-      });
-      if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.detail || "Batch prediction failed");
-      }
-      const data = await res.json();
-      setBatchResult(data);
-    } catch (err) {
-      setBatchError(err.message);
-    } finally {
-      setBatchLoading(false);
-    }
-  };
-
-  // Download Batch ZIP
-  const handleDownloadBatchZip = async () => {
-    if (!batchResult || !batchResult.results) return;
-
-    const formData = new FormData();
-    formData.append('results_json', JSON.stringify(batchResult.results));
-
-    try {
-      const res = await fetch(`${API_BASE}/api/batch/download`, {
-        method: 'POST',
-        body: formData
-      });
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = "GTSDB_Detections_Results.zip";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } catch (err) {
-      alert("Failed to download ZIP: " + err.message);
-    }
-  };
-
-  // Live Camera Scan logic (Supports switching between Rear & Front camera)
   const startCamera = async (facing = cameraFacingMode) => {
     setCameraError(null);
-    
-    // Stop current stream if running
+
     if (videoRef.current && videoRef.current.srcObject) {
-      const stream = videoRef.current.srcObject;
-      stream.getTracks().forEach(track => track.stop());
+      videoRef.current.srcObject.getTracks().forEach((track) => track.stop());
     }
 
     try {
       let stream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: facing } 
+        // Lightweight 720p stream keeps mobile camera crisp without burning extra memory
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 960 }, height: { ideal: 540 }, facingMode: facing },
+          audio: false,
         });
-      } catch (e1) {
-        // Fallback for mobile browsers with basic constraint syntax
-        stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { facingMode: facing } 
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: facing },
+          audio: false,
         });
       }
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        videoRef.current.play();
+        await videoRef.current.play();
         setCameraActive(true);
+        if (scanEngineRef.current === 'local') {
+          ensureBrowserDetector();
+        }
       }
     } catch (err) {
-      console.error("Camera access error:", err);
-      setCameraError("Camera access denied or unreadable. Please check camera permissions in your browser.");
+      console.error('Camera access error:', err);
+      setCameraError('Camera access denied or unavailable. Check browser permissions and HTTPS.');
       setCameraActive(false);
     }
   };
 
   const stopCamera = () => {
     if (videoRef.current && videoRef.current.srcObject) {
-      const stream = videoRef.current.srcObject;
-      stream.getTracks().forEach(track => track.stop());
+      videoRef.current.srcObject.getTracks().forEach((track) => track.stop());
       videoRef.current.srcObject = null;
     }
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
+    if (renderLoopRef.current) {
+      cancelAnimationFrame(renderLoopRef.current);
     }
+    latestDetectionsRef.current = [];
+    setCameraDetections([]);
+    setActiveSignal(null);
     setCameraActive(false);
   };
 
@@ -207,125 +228,139 @@ export default function App() {
     }
   };
 
+  // Continuous smooth canvas render loop + lightweight paced inference
   useEffect(() => {
     if (!cameraActive) return;
+    let cancelled = false;
 
-    const processFrame = async () => {
-      if (!videoRef.current || !canvasRef.current || isProcessingFrame.current) {
-        animFrameRef.current = requestAnimationFrame(processFrame);
-        return;
-      }
-
+    const tick = () => {
+      if (cancelled) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (video.readyState !== 4) {
-        animFrameRef.current = requestAnimationFrame(processFrame);
-        return;
+
+      if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
+        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        // Overlay latest detections cleanly on top of smooth live video
+        for (const det of latestDetectionsRef.current) {
+          const [x, y, w, h] = det.bbox;
+          const isLight = det.category === 'traffic_light';
+          const boxColor = isLight
+            ? (SIGNAL_UI[det.signal_state]?.color || '#94a3b8')
+            : '#38bdf8';
+
+          ctx.strokeStyle = boxColor;
+          ctx.lineWidth = Math.max(2, Math.round(canvas.width / 320));
+          ctx.strokeRect(x, y, w, h);
+
+          const label = `${det.class_name} (${det.confidence_percent})`;
+          ctx.font = '600 14px Inter, sans-serif';
+          const textWidth = ctx.measureText(label).width;
+          const textY = Math.max(20, y - 6);
+          ctx.fillStyle = boxColor;
+          ctx.fillRect(x, textY - 16, textWidth + 10, 20);
+          ctx.fillStyle = '#07090e';
+          ctx.fillText(label, x + 5, textY - 1);
+        }
+
+        // Trigger lightweight paced inference when ready
+        const now = performance.now();
+        const paceMs = SCAN_PACES[scanPaceRef.current]?.intervalMs ?? 120;
+        if (!isInferringRef.current && now - lastInferTimeRef.current >= paceMs) {
+          isInferringRef.current = true;
+          lastInferTimeRef.current = now;
+
+          (async () => {
+            try {
+              let result = null;
+              if (scanEngineRef.current === 'local') {
+                const det = await ensureBrowserDetector();
+                if (det && det.isReady()) {
+                  result = await det.detectVideoFrame(
+                    video,
+                    confidenceRef.current,
+                    classNamesRef.current
+                  );
+                }
+              } else {
+                result = await runCloudFrameScan(video);
+              }
+
+              if (!cancelled && result) {
+                latestDetectionsRef.current = result.detections;
+                setCameraDetections(result.detections);
+                setActiveSignal(result.active_signal || null);
+                setCameraLatency(Math.round(result.latency_ms));
+                setCameraFps(result.fps);
+              }
+            } catch (err) {
+              console.error('Live scan error:', err);
+            } finally {
+              isInferringRef.current = false;
+            }
+          })();
+        }
       }
 
-      isProcessingFrame.current = true;
-      const ctx = canvas.getContext('2d');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-      canvas.toBlob(async (blob) => {
-        if (!blob) {
-          isProcessingFrame.current = false;
-          animFrameRef.current = requestAnimationFrame(processFrame);
-          return;
-        }
-
-        const formData = new FormData();
-        formData.append('file', blob, 'frame.jpg');
-
-        const t0 = performance.now();
-        try {
-          const res = await fetch(`${API_BASE}/api/predict/frame?confidence=${confidence}`, {
-            method: 'POST',
-            body: formData
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const t1 = performance.now();
-            setCameraLatency(Math.round(t1 - t0));
-            setCameraFps(data.fps || Math.round(1000 / (t1 - t0)));
-            setCameraDetections(data.detections || []);
-
-            // Draw bounding boxes over video stream
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            data.detections.forEach((det) => {
-              const [x, y, w, h] = det.bbox;
-              ctx.strokeStyle = '#38bdf8';
-              ctx.lineWidth = 3;
-              ctx.strokeRect(x, y, w, h);
-
-              ctx.fillStyle = '#38bdf8';
-              ctx.font = 'bold 16px Inter, sans-serif';
-              ctx.fillText(`${det.class_name} (${det.confidence_percent})`, x, Math.max(20, y - 8));
-            });
-          }
-        } catch (e) {
-          console.error("Frame inference error:", e);
-        } finally {
-          isProcessingFrame.current = false;
-          if (cameraActive) {
-            animFrameRef.current = requestAnimationFrame(processFrame);
-          }
-        }
-      }, 'image/jpeg', 0.8);
+      renderLoopRef.current = requestAnimationFrame(tick);
     };
 
-    animFrameRef.current = requestAnimationFrame(processFrame);
-
+    renderLoopRef.current = requestAnimationFrame(tick);
     return () => {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      cancelled = true;
+      if (renderLoopRef.current) cancelAnimationFrame(renderLoopRef.current);
     };
-  }, [cameraActive, confidence]);
+  }, [cameraActive]);
+
+  const trafficLights = cameraDetections.filter((d) => d.category === 'traffic_light');
+  const trafficSigns = cameraDetections.filter((d) => d.category !== 'traffic_light');
+  const signalTheme = activeSignal ? SIGNAL_UI[activeSignal] : null;
+  const activeClassList = modelInfo?.supported_classes || DEFAULT_CLASS_NAMES;
 
   return (
     <div className="app-layout">
-      {/* Header */}
       <header className="header">
         <div className="header-inner">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <div style={{ background: 'linear-gradient(135deg, #38bdf8, #a855f7)', padding: '0.6rem', borderRadius: '12px', flexShrink: 0 }}>
+            <div style={{ background: 'linear-gradient(135deg, #38bdf8, #22c55e)', padding: '0.6rem', borderRadius: '12px', flexShrink: 0 }}>
               <Activity size={24} color="#fff" />
             </div>
             <div>
-              <h1 className="header-title">
-                Traffic Sign Recognition
-              </h1>
+              <h1 className="header-title">Traffic Sign &amp; Light Live Scanner</h1>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                GTSDB Benchmark • YOLOv8 + ONNX • Author: <strong style={{ color: 'var(--accent-cyan)' }}>Nathenael Ermias</strong>
+                {modelInfo?.model_architecture || 'YOLO26s'} • 63 Signs + 4 Traffic Light States •{' '}
+                <strong style={{ color: 'var(--accent-cyan)' }}>Nathenael Ermias</strong>
               </p>
             </div>
           </div>
 
-          {/* Navigation Tabs */}
           <nav className="nav-tabs">
-            <button className={`tab-btn ${activeTab === 'single' ? 'active' : ''}`} onClick={() => setActiveTab('single')}>
-              <Upload size={18} /> <span>Single Image</span>
+            <button
+              className={`tab-btn ${activeTab === 'scanner' ? 'active' : ''}`}
+              onClick={() => setActiveTab('scanner')}
+            >
+              <Camera size={18} /> <span>Live Scanner</span>
             </button>
-            <button className={`tab-btn ${activeTab === 'batch' ? 'active' : ''}`} onClick={() => setActiveTab('batch')}>
-              <Layers size={18} /> <span>Batch Process</span>
-            </button>
-            <button className={`tab-btn ${activeTab === 'camera' ? 'active' : ''}`} onClick={() => setActiveTab('camera')}>
-              <Camera size={18} /> <span>Live Webcam</span>
-            </button>
-            <button className={`tab-btn ${activeTab === 'info' ? 'active' : ''}`} onClick={() => setActiveTab('info')}>
-              <Info size={18} /> <span>Model Specs</span>
+            <button
+              className={`tab-btn ${activeTab === 'info' ? 'active' : ''}`}
+              onClick={() => setActiveTab('info')}
+            >
+              <Info size={18} /> <span>Model &amp; Classes</span>
             </button>
           </nav>
         </div>
       </header>
 
       <main className="main-container">
-        {/* Top Global Controls: Confidence Slider & Specs Bar */}
-        <div className="glass-card controls-bar" style={{ padding: '1.25rem', marginBottom: '2rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1.5rem' }}>
-          <div className="slider-container" style={{ minWidth: '280px', flex: 1 }}>
-            <Sliders size={20} color="var(--accent-cyan)" />
+        {/* Global Controls Bar */}
+        <div className="glass-card controls-bar" style={{ padding: '1.1rem 1.25rem', marginBottom: '1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+          <div className="slider-container" style={{ minWidth: '250px', flex: 1 }}>
+            <Sliders size={18} color="var(--accent-cyan)" />
             <div style={{ flex: 1 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.35rem', fontSize: '0.85rem' }}>
                 <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Confidence Threshold</span>
@@ -333,337 +368,250 @@ export default function App() {
                   {(confidence * 100).toFixed(0)}% ({confidence.toFixed(2)})
                 </span>
               </div>
-              <input 
-                type="range" 
-                min="0.05" 
-                max="0.95" 
-                step="0.05" 
-                value={confidence} 
+              <input
+                type="range"
+                min="0.05"
+                max="0.95"
+                step="0.05"
+                value={confidence}
                 onChange={(e) => setConfidence(parseFloat(e.target.value))}
-                className="slider-input" 
+                className="slider-input"
               />
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-            <div className="badge badge-cyan">
-              <Zap size={14} /> Latency: {modelInfo ? `${modelInfo.latency_ms} ms` : '18.5 ms'}
-            </div>
-            <div className="badge badge-purple">
-              <Activity size={14} /> FPS: {modelInfo ? `${modelInfo.fps} FPS` : '54 FPS'}
-            </div>
-            <div className="badge badge-emerald">
-              <CheckCircle2 size={14} /> mAP@0.5: {modelInfo ? `${(modelInfo.map50 * 100).toFixed(1)}%` : '3.0%'}
+          <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              className="btn-secondary"
+              style={{ padding: '0.45rem 0.85rem', minHeight: '38px', fontSize: '0.8rem' }}
+              onClick={() => setScanEngine(scanEngine === 'local' ? 'cloud' : 'local')}
+              title="Switch between light On-Device browser scanning and Light Cloud JSON API"
+            >
+              {scanEngine === 'local' ? <Cpu size={15} color="var(--accent-emerald)" /> : <Cloud size={15} color="var(--accent-cyan)" />}
+              <span>{scanEngine === 'local' ? 'Mode: On-Device WASM' : 'Mode: Light Cloud API'}</span>
+            </button>
+
+            <div className="pace-selector">
+              {Object.entries(SCAN_PACES).map(([key, cfg]) => (
+                <button
+                  key={key}
+                  className={`pace-btn ${scanPace === key ? 'active' : ''}`}
+                  onClick={() => setScanPace(key)}
+                >
+                  {cfg.label}
+                </button>
+              ))}
             </div>
           </div>
         </div>
 
-        {/* TAB 1: SINGLE IMAGE DETECTION */}
-        {activeTab === 'single' && (
+        {/* TAB 1: LIVE CAMERA SCANNER (NO UPLOADING) */}
+        {activeTab === 'scanner' && (
           <div className="responsive-grid">
-            <div className="glass-card" style={{ padding: '1.5rem' }}>
-              <h2 style={{ fontSize: '1.2rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Upload size={20} color="var(--accent-cyan)" /> Upload Single Driving Scene
-              </h2>
-
-              <div 
-                className="dropzone"
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-                    handleSingleImageUpload(e.dataTransfer.files[0]);
-                  }
+            <div className="glass-card" style={{ padding: '1.25rem' }}>
+              {/* Live Traffic Light Signal Banner */}
+              <div
+                className="signal-banner"
+                style={{
+                  background: signalTheme ? signalTheme.bg : 'rgba(255, 255, 255, 0.03)',
+                  borderColor: signalTheme ? signalTheme.border : 'var(--border-color)',
                 }}
-                onClick={() => document.getElementById('single-input').click()}
               >
-                <input 
-                  type="file" 
-                  id="single-input" 
-                  accept="image/*" 
-                  style={{ display: 'none' }} 
-                  onChange={(e) => e.target.files && handleSingleImageUpload(e.target.files[0])}
-                />
-                <Upload size={48} color="var(--accent-cyan)" style={{ marginBottom: '1rem', opacity: 0.8 }} />
-                <p style={{ fontSize: '1.05rem', fontWeight: 600, marginBottom: '0.5rem' }}>
-                  Tap or drag an image here to scan
-                </p>
-                <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-                  Supports full-resolution driving scene images (JPG, PNG, WEBP)
-                </p>
-              </div>
-
-              {singleLoading && (
-                <div style={{ textAlign: 'center', padding: '3rem' }}>
-                  <RefreshCw className="spin" size={40} color="var(--accent-cyan)" style={{ animation: 'spin 1s linear infinite' }} />
-                  <p style={{ marginTop: '1rem', color: 'var(--text-secondary)' }}>Running ONNX Runtime Inference...</p>
-                </div>
-              )}
-
-              {singleError && (
-                <div className="glass-card" style={{ marginTop: '1.5rem', padding: '1rem', borderColor: 'var(--accent-rose)', background: 'rgba(244, 63, 94, 0.1)' }}>
-                  <p style={{ color: 'var(--accent-rose)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    <AlertTriangle size={18} /> {singleError}
-                  </p>
-                </div>
-              )}
-
-              {singleResult && !singleLoading && (
-                <div style={{ marginTop: '2rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Annotated Object Detection Result</h3>
-                    <div style={{ display: 'flex', gap: '0.5rem' }}>
-                      <span className="badge badge-cyan">{singleResult.count} Signs Detected</span>
-                      <span className="badge badge-purple">{singleResult.latency_ms} ms</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                  <span
+                    className="signal-dot"
+                    style={{
+                      backgroundColor: signalTheme ? signalTheme.color : '#475569',
+                      boxShadow: signalTheme ? `0 0 14px ${signalTheme.color}` : 'none',
+                    }}
+                  />
+                  <div>
+                    <div style={{ fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-secondary)' }}>
+                      Live Traffic Signal Status
+                    </div>
+                    <div style={{ fontWeight: 800, fontSize: '0.98rem', color: signalTheme ? signalTheme.color : 'var(--text-primary)' }}>
+                      {signalTheme ? signalTheme.label : (cameraActive ? 'Scanning for Traffic Lights & Road Signs...' : 'Camera Standby — Press Start Camera')}
                     </div>
                   </div>
+                </div>
 
-                  <div style={{ position: 'relative', borderRadius: '12px', overflow: 'hidden', border: '1px solid var(--border-color)', background: '#000' }}>
-                    <img 
-                      src={singleResult.annotated_image} 
-                      alt="Detection Result" 
-                      style={{ width: '100%', height: 'auto', display: 'block', maxHeight: '600px', objectFit: 'contain' }} 
-                    />
-                  </div>
+                {localModelStatus === 'loading' && (
+                  <span className="badge badge-cyan">Loading On-Device Model...</span>
+                )}
+                {localModelStatus === 'ready' && scanEngine === 'local' && (
+                  <span className="badge badge-emerald">Edge WASM Ready</span>
+                )}
+              </div>
+
+              {/* Camera Controls Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {cameraActive ? (
+                    <>
+                      <span className="badge badge-emerald">FPS: {cameraFps}</span>
+                      <span className="badge badge-cyan">{cameraLatency} ms</span>
+                      <span className="badge badge-purple">{cameraDetections.length} Detected</span>
+                    </>
+                  ) : (
+                    <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                      Zero-upload live camera scanning
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button className="btn-secondary" onClick={toggleCameraFacingMode}>
+                    <RefreshCw size={16} />
+                    <span>{cameraFacingMode === 'environment' ? 'Rear Camera' : 'Front Camera'}</span>
+                  </button>
+
+                  {!cameraActive ? (
+                    <button className="btn-primary" onClick={() => startCamera(cameraFacingMode)}>
+                      <Play size={18} /> Start Camera
+                    </button>
+                  ) : (
+                    <button
+                      className="btn-secondary"
+                      style={{ borderColor: 'var(--accent-rose)', color: 'var(--accent-rose)' }}
+                      onClick={stopCamera}
+                    >
+                      <Square size={16} /> Stop
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {cameraError && (
+                <div className="glass-card" style={{ padding: '1rem', marginBottom: '1rem', borderColor: 'var(--accent-rose)', background: 'rgba(244, 63, 94, 0.1)' }}>
+                  <p style={{ color: 'var(--accent-rose)', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
+                    <AlertTriangle size={18} /> {cameraError}
+                  </p>
                 </div>
               )}
+
+              <div className="video-container">
+                <video ref={videoRef} playsInline muted style={{ display: 'none' }} />
+                <canvas
+                  ref={canvasRef}
+                  style={{ width: '100%', height: 'auto', maxHeight: '600px', display: cameraActive ? 'block' : 'none', borderRadius: '12px' }}
+                />
+
+                {!cameraActive && (
+                  <div style={{ textAlign: 'center', padding: '2.5rem 1rem' }}>
+                    <Camera size={56} color="var(--accent-emerald)" style={{ opacity: 0.45, marginBottom: '1rem' }} />
+                    <p style={{ fontSize: '1rem', color: 'var(--text-secondary)', marginBottom: '1.25rem' }}>
+                      Point your rear camera at road signs or traffic lights to scan live
+                    </p>
+                    <button className="btn-primary" onClick={() => startCamera(cameraFacingMode)}>
+                      <Play size={18} /> Start Live Scanner
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
-            {/* Detections Side Panel */}
-            {singleResult && (
-              <div className="glass-card" style={{ padding: '1.5rem' }}>
-                <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.75rem' }}>
-                  Detected Signs ({singleResult.count})
-                </h3>
+            {/* Live Detections Side Panel */}
+            <div className="glass-card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <h2 style={{ fontSize: '1.05rem', fontWeight: 700, borderBottom: '1px solid var(--border-color)', paddingBottom: '0.65rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span>Live Detections</span>
+                <span className="badge badge-cyan">{cameraDetections.length}</span>
+              </h2>
 
-                {singleResult.count === 0 ? (
-                  <p style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '2rem 0' }}>
-                    No signs detected above threshold {(confidence * 100).toFixed(0)}%. Lower the slider to see lower-confidence detections.
-                  </p>
+              <div>
+                <h3 style={{ fontSize: '0.8rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-secondary)', marginBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <ShieldAlert size={14} color="#fbbf24" /> Traffic Lights ({trafficLights.length})
+                </h3>
+                {trafficLights.length === 0 ? (
+                  <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>No traffic lights in view.</p>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', maxHeight: '500px', overflowY: 'auto' }}>
-                    {singleResult.detections.map((det, idx) => (
-                      <div key={idx} style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '0.85rem', borderRadius: '10px', border: '1px solid var(--border-color)' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
-                          <span style={{ fontWeight: 700, color: 'var(--accent-cyan)', fontSize: '0.95rem' }}>{det.class_name}</span>
-                          <span className="badge badge-emerald">{det.confidence_percent}</span>
-                        </div>
-                        <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                          BBox [X, Y, W, H]: {det.bbox.join(', ')}
-                        </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                    {trafficLights.map((det, idx) => (
+                      <div
+                        key={`tl-${idx}`}
+                        className="detection-row"
+                        style={{ borderColor: SIGNAL_UI[det.signal_state]?.border || 'var(--border-color)' }}
+                      >
+                        <span style={{ fontWeight: 700, color: SIGNAL_UI[det.signal_state]?.color || '#fff', fontSize: '0.9rem' }}>
+                          {det.class_name}
+                        </span>
+                        <span className="badge badge-emerald">{det.confidence_percent}</span>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
-            )}
-          </div>
-        )}
 
-        {/* TAB 2: BATCH PROCESSING */}
-        {activeTab === 'batch' && (
-          <div className="glass-card" style={{ padding: '1.5rem' }}>
-            <h2 style={{ fontSize: '1.2rem', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Layers size={20} color="var(--accent-purple)" /> Batch Processing & ZIP Export
-            </h2>
-
-            <div 
-              className="dropzone"
-              onClick={() => document.getElementById('batch-input').click()}
-            >
-              <input 
-                type="file" 
-                id="batch-input" 
-                multiple 
-                accept="image/*,.zip" 
-                style={{ display: 'none' }} 
-                onChange={handleBatchUpload}
-              />
-              <FileArchive size={48} color="var(--accent-purple)" style={{ marginBottom: '1rem', opacity: 0.8 }} />
-              <p style={{ fontSize: '1.05rem', fontWeight: 600, marginBottom: '0.5rem' }}>
-                Upload multiple images or a single ZIP archive
-              </p>
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-                Processes entire directory of driving scenes automatically
-              </p>
-            </div>
-
-            {batchLoading && (
-              <div style={{ textAlign: 'center', padding: '3rem' }}>
-                <RefreshCw className="spin" size={40} color="var(--accent-purple)" style={{ animation: 'spin 1s linear infinite' }} />
-                <p style={{ marginTop: '1rem', color: 'var(--text-secondary)' }}>Processing Batch Images with ONNX Runtime...</p>
-              </div>
-            )}
-
-            {batchError && (
-              <div className="glass-card" style={{ marginTop: '1.5rem', padding: '1rem', borderColor: 'var(--accent-rose)', background: 'rgba(244, 63, 94, 0.1)' }}>
-                <p style={{ color: 'var(--accent-rose)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <AlertTriangle size={18} /> {batchError}
-                </p>
-              </div>
-            )}
-
-            {batchResult && !batchLoading && (
-              <div style={{ marginTop: '2rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', flexWrap: 'wrap', gap: '1rem' }}>
-                  <div>
-                    <h3 style={{ fontSize: '1.2rem', fontWeight: 700 }}>Batch Results</h3>
-                    <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
-                      Processed {batchResult.processed_count} images • Speed: {batchResult.overall_fps} FPS
-                    </p>
-                  </div>
-                  <button className="btn-primary" onClick={handleDownloadBatchZip}>
-                    <Download size={18} /> Download All Results (ZIP + CSV)
-                  </button>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '1rem' }}>
-                  {batchResult.results.map((item, idx) => (
-                    <div key={idx} className="glass-card" style={{ padding: '0.85rem', overflow: 'hidden' }}>
-                      <img 
-                        src={item.annotated_image} 
-                        alt={item.filename} 
-                        style={{ width: '100%', height: '160px', objectFit: 'cover', borderRadius: '8px', marginBottom: '0.75rem' }} 
-                      />
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontWeight: 600, fontSize: '0.85rem', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap', maxWidth: '140px' }}>
-                          {item.filename}
-                        </span>
-                        <span className="badge badge-purple">{item.count} signs</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 3: LIVE CAMERA SCAN (Mobile Rear Camera + Switch Button) */}
-        {activeTab === 'camera' && (
-          <div className="glass-card" style={{ padding: '1.5rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', flexWrap: 'wrap', gap: '1rem' }}>
               <div>
-                <h2 style={{ fontSize: '1.2rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <Camera size={20} color="var(--accent-emerald)" /> Live Camera Detection
-                </h2>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
-                  Real-time traffic sign detection via browser camera stream
-                </p>
-              </div>
-
-              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                <button 
-                  className="btn-secondary" 
-                  onClick={toggleCameraFacingMode} 
-                  title="Switch between Rear and Front camera"
-                  style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
-                >
-                  <RefreshCw size={16} /> 
-                  <span>{cameraFacingMode === 'environment' ? 'Rear (Back)' : 'Front (Selfie)'}</span>
-                </button>
-
-                {cameraActive && (
-                  <>
-                    <div className="badge badge-emerald">FPS: {cameraFps}</div>
-                    <div className="badge badge-cyan">{cameraLatency} ms</div>
-                    <button className="btn-secondary" style={{ borderColor: 'var(--accent-rose)', color: 'var(--accent-rose)' }} onClick={stopCamera}>
-                      <Square size={16} /> Stop
-                    </button>
-                  </>
-                )}
-                {!cameraActive && (
-                  <button className="btn-primary" onClick={() => startCamera(cameraFacingMode)}>
-                    <Play size={18} /> Start Camera
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {cameraError && (
-              <div className="glass-card" style={{ padding: '1.25rem', marginBottom: '1.5rem', borderColor: 'var(--accent-rose)', background: 'rgba(244, 63, 94, 0.1)' }}>
-                <p style={{ color: 'var(--accent-rose)', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
-                  <AlertTriangle size={20} /> {cameraError}
-                </p>
-              </div>
-            )}
-
-            <div className="video-container">
-              <video 
-                ref={videoRef} 
-                playsInline 
-                muted 
-                style={{ display: 'none' }} 
-              />
-              <canvas 
-                ref={canvasRef} 
-                style={{ width: '100%', height: 'auto', maxHeight: '600px', display: cameraActive ? 'block' : 'none', borderRadius: '12px' }} 
-              />
-
-              {!cameraActive && (
-                <div style={{ textAlign: 'center', padding: '2.5rem 1rem' }}>
-                  <Camera size={56} color="var(--accent-emerald)" style={{ opacity: 0.4, marginBottom: '1rem' }} />
-                  <p style={{ fontSize: '1rem', color: 'var(--text-secondary)', marginBottom: '1.25rem' }}>
-                    Tap "Start Camera" to scan traffic signs with your mobile camera
-                  </p>
-                  <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-                    <button className="btn-primary" onClick={() => startCamera(cameraFacingMode)}>
-                      <Play size={18} /> Start Camera
-                    </button>
-                    <button className="btn-secondary" onClick={toggleCameraFacingMode}>
-                      <RefreshCw size={16} /> Switch to {cameraFacingMode === 'environment' ? 'Front' : 'Rear'}
-                    </button>
+                <h3 style={{ fontSize: '0.8rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-secondary)', marginBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <TrafficCone size={14} color="var(--accent-cyan)" /> Traffic Signs ({trafficSigns.length})
+                </h3>
+                {trafficSigns.length === 0 ? (
+                  <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>No traffic signs in view above {(confidence * 100).toFixed(0)}%.</p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', maxHeight: '340px', overflowY: 'auto' }}>
+                    {trafficSigns.map((det, idx) => (
+                      <div key={`ts-${idx}`} className="detection-row">
+                        <span style={{ fontWeight: 600, color: 'var(--accent-cyan)', fontSize: '0.9rem' }}>
+                          {det.class_name}
+                        </span>
+                        <span className="badge badge-cyan">{det.confidence_percent}</span>
+                      </div>
+                    ))}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         )}
 
-        {/* TAB 4: MODEL SPECS & DATASET INFO */}
+        {/* TAB 2: MODEL SPECS & 47 CLASSES */}
         {activeTab === 'info' && (
           <div>
             <div className="stats-grid">
               <div className="glass-card metric-card">
-                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>mAP@0.5 Overall</span>
-                <span className="metric-value">{modelInfo ? `${(modelInfo.map50 * 100).toFixed(1)}%` : '3.0%'}</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Architecture</span>
+                <span className="metric-value" style={{ fontSize: '1.45rem' }}>{modelInfo?.model_architecture || 'YOLO26s'}</span>
               </div>
               <div className="glass-card metric-card">
-                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>mAP@0.5:0.95</span>
-                <span className="metric-value">{modelInfo ? `${(modelInfo.map50_95 * 100).toFixed(1)}%` : '2.35%'}</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Train Images</span>
+                <span className="metric-value">{modelInfo?.train_images_count ? `${modelInfo.train_images_count}` : '3,000'}</span>
               </div>
               <div className="glass-card metric-card">
-                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Inference Speed</span>
-                <span className="metric-value">{modelInfo ? `${modelInfo.fps} FPS` : '54 FPS'}</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>mAP@0.5</span>
+                <span className="metric-value">{modelInfo ? `${(modelInfo.map50 * 100).toFixed(1)}%` : '—'}</span>
               </div>
               <div className="glass-card metric-card">
-                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Runtime Engine</span>
-                <span className="metric-value" style={{ fontSize: '1.4rem' }}>ONNX Runtime</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Detectable Classes</span>
+                <span className="metric-value">{activeClassList.length}</span>
               </div>
             </div>
 
-            <div className="glass-card" style={{ padding: '1.5rem', marginBottom: '2rem' }}>
-              <h2 style={{ fontSize: '1.2rem', fontWeight: 800, marginBottom: '1rem', color: 'var(--accent-cyan)' }}>
-                Dataset & Class Imbalance Analysis (GTSDB)
+            <div className="glass-card" style={{ padding: '1.5rem', marginBottom: '1.5rem' }}>
+              <h2 style={{ fontSize: '1.15rem', fontWeight: 800, marginBottom: '0.75rem', color: 'var(--accent-cyan)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Zap size={18} /> Lightweight Live Scanning Architecture
               </h2>
-              <p style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: '1.25rem' }}>
-                The German Traffic Sign Detection Benchmark (GTSDB) contains 600 training scenes and 300 test scenes covering 43 traffic sign categories.
-                Due to real-world driving data collection constraints, the dataset suffers from extreme class imbalance:
-              </p>
-              <ul style={{ color: 'var(--text-secondary)', paddingLeft: '1.5rem', lineHeight: 1.8, marginBottom: '1.5rem' }}>
-                <li><strong>Frequent Classes:</strong> Classes like <em>Speed Limit 30/50/80</em>, <em>Priority Road</em>, and <em>Keep Right</em> contain 20 to 45 training instances.</li>
-                <li><strong>Data Scarcity Classes:</strong> Classes such as <em>Road narrows right</em>, <em>Wild animals crossing</em>, and <em>Go straight or left</em> contain 0 training instances in the standard benchmark split.</li>
+              <ul style={{ color: 'var(--text-secondary)', paddingLeft: '1.25rem', lineHeight: 1.75, fontSize: '0.92rem' }}>
+                <li><strong>Industry Model (YOLO26):</strong> Small-Target-Aware Label Assignment (STAL) + native NMS-free inference head for tiny roadside signs and traffic signals.</li>
+                <li><strong>World-Class Combined Dataset (3,000+ Real Images):</strong> Merges <em>StreetSignSet</em> (63 multi-country traffic sign classes) and <em>LISA + TLoNY Traffic Lights</em> (Red, Yellow, Green, Off states across day &amp; night).</li>
+                <li><strong>Light On-Device Browser Scanning:</strong> Runs <code>onnxruntime-web</code> WASM directly on the device using a preallocated <code>640×640</code> buffer with zero video upload bandwidth, plus a light JSON-only server fallback.</li>
               </ul>
             </div>
 
-            {/* Author Credit Card */}
-            <div className="glass-card" style={{ padding: '1.5rem', border: '1px solid var(--accent-purple)' }}>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--accent-purple)', marginBottom: '0.5rem' }}>
-                Production Author Attribution
+            <div className="glass-card" style={{ padding: '1.5rem' }}>
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 700, marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <CheckCircle2 size={18} color="var(--accent-emerald)" /> Supported Classes ({activeClassList.length})
               </h3>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-                Designed, trained, and deployed by <strong>Nathenael Ermias</strong> for production Traffic Sign Recognition.
-              </p>
+              <div className="class-chip-grid">
+                {activeClassList.map((name, idx) => (
+                  <span
+                    key={idx}
+                    className={`badge ${name.toLowerCase().startsWith('traffic light') ? 'badge-amber' : 'badge-cyan'}`}
+                    style={{ justifyContent: 'flex-start' }}
+                  >
+                    #{idx} {formatClassLabel(name)}
+                  </span>
+                ))}
+              </div>
             </div>
           </div>
         )}

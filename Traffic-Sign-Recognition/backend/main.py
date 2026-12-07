@@ -2,7 +2,7 @@ import io
 import json
 import mimetypes
 import os
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
@@ -11,6 +11,7 @@ from onnx_detector import CLASS_NAMES, GTSDBDetector, TRAFFIC_LIGHT_START_ID
 
 mimetypes.add_type("application/javascript", ".mjs")
 mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("application/octet-stream", ".onnx")
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(PROJECT_DIR, "models")
@@ -31,6 +32,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith(".html"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    elif path.startswith("/models/") or path.startswith("/ort-wasm/") or path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "public, max-age=604800"
+    return response
 
 detector = GTSDBDetector(model_path=MODEL_PATH, metrics_path=METRICS_PATH)
 

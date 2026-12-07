@@ -1,0 +1,17 @@
+{
+  "name": "RoadVision Live — Traffic Sign & Light Scanner",
+  "short_name": "RoadVision",
+  "description": "Lightweight real-time mobile scanner for 63 traffic signs and Red/Yellow/Green traffic lights using YOLO26 + ONNX.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07090e",
+  "theme_color": "#07090e",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

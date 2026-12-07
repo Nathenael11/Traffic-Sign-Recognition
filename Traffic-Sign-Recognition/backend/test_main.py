@@ -96,6 +96,15 @@ def test_models_static_mount():
     if os.path.exists(model_path):
         response = client.head("/models/best.onnx")
         assert response.status_code == 200
+        assert "max-age=" in response.headers.get("cache-control", "")
+
+
+def test_root_no_cache_header():
+    dist_index = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist", "index.html")
+    if os.path.exists(dist_index):
+        res = client.get("/")
+        assert res.status_code == 200
+        assert "no-cache" in res.headers.get("cache-control", "")
 
 
 def test_ort_wasm_assets_mime_types():

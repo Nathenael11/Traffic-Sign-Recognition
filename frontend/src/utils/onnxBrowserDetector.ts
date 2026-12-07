@@ -1,5 +1,3 @@
-import * as ort from 'onnxruntime-web/wasm';
-
 export const DEFAULT_CLASS_NAMES: string[] = [
   'prio_give_way', 'prio_stop', 'prio_priority_road', 'forb_speed_over_5', 'forb_speed_over_10',
   'forb_speed_over_20', 'forb_speed_over_30', 'forb_speed_over_40', 'forb_speed_over_50',
@@ -89,62 +87,17 @@ function getTrafficLightState(rawName: string): SignalState {
   return 'off';
 }
 
-function computeIoU(a: [number, number, number, number], b: [number, number, number, number]): number {
-  const ax2 = a[0] + a[2];
-  const ay2 = a[1] + a[3];
-  const bx2 = b[0] + b[2];
-  const by2 = b[1] + b[3];
-
-  const ix1 = Math.max(a[0], b[0]);
-  const iy1 = Math.max(a[1], b[1]);
-  const ix2 = Math.min(ax2, bx2);
-  const iy2 = Math.min(ay2, by2);
-
-  const iw = Math.max(0, ix2 - ix1);
-  const ih = Math.max(0, iy2 - iy1);
-  const inter = iw * ih;
-  const union = a[2] * a[3] + b[2] * b[3] - inter;
-  return union > 0 ? inter / union : 0;
-}
-
-function applyNMS(
-  boxes: [number, number, number, number][],
-  scores: number[],
-  classIds: number[],
-  iouThresh: number
-): Array<{ bbox: [number, number, number, number]; conf: number; cid: number }> {
-  const order = scores.map((_, idx) => idx).sort((i, j) => scores[j] - scores[i]);
-  const kept: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }> = [];
-  const suppressed = new Uint8Array(order.length);
-
-  for (let i = 0; i < order.length; i++) {
-    if (suppressed[i]) continue;
-    const idxA = order[i];
-    const boxA = boxes[idxA];
-    kept.push({ bbox: boxA, conf: scores[idxA], cid: classIds[idxA] });
-
-    for (let j = i + 1; j < order.length; j++) {
-      if (suppressed[j]) continue;
-      const idxB = order[j];
-      if (computeIoU(boxA, boxes[idxB]) > iouThresh) {
-        suppressed[j] = 1;
-      }
-    }
-  }
-  return kept;
-}
-
 export class OnnxBrowserDetector {
-  private session: ort.InferenceSession | null = null;
-  private inputName = 'images';
-  private outputName = 'output0';
+  private worker: Worker | null = null;
+  private ready = false;
   private inputSize = 640;
   private isNmsFree = false;
   private loadingPromise: Promise<void> | null = null;
+  private reqCounter = 0;
+  private pending = new Map<number, { resolve: (v: { decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }>; onnxLatencyMs: number; isNmsFree: boolean }) => void; reject: (e: Error) => void }>();
 
   private prepCanvas: HTMLCanvasElement;
   private prepCtx: CanvasRenderingContext2D;
-  private inputBuffer: Float32Array;
 
   constructor() {
     this.prepCanvas = document.createElement('canvas');
@@ -155,69 +108,88 @@ export class OnnxBrowserDetector {
       throw new Error('Could not initialize 2D preprocessing canvas.');
     }
     this.prepCtx = ctx;
-    this.inputBuffer = new Float32Array(3 * this.inputSize * this.inputSize);
   }
 
   public isReady(): boolean {
-    return this.session !== null;
+    return this.ready;
   }
 
   public getIsNmsFree(): boolean {
     return this.isNmsFree;
   }
 
-  public async init(modelUrl = '/models/best.onnx'): Promise<void> {
-    if (this.session) return;
+  public async init(modelUrl = '/models/best.onnx', onProgress?: (pct: number) => void): Promise<void> {
+    if (this.ready) return;
     if (this.loadingPromise) return this.loadingPromise;
 
-    this.loadingPromise = (async () => {
-      ort.env.wasm.wasmPaths = '/ort-wasm/';
-      ort.env.wasm.numThreads = 1;
-      ort.env.wasm.proxy = false;
+    this.loadingPromise = new Promise<void>((resolve, reject) => {
+      try {
+        const worker = new Worker(new URL('./onnxWorker.ts', import.meta.url), { type: 'module' });
+        this.worker = worker;
 
-      const session = await ort.InferenceSession.create(modelUrl, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-      });
+        worker.onmessage = (ev: MessageEvent) => {
+          const msg = ev.data;
+          if (msg.type === 'progress') {
+            if (onProgress) onProgress(msg.percent);
+            return;
+          }
+          if (msg.type === 'ready') {
+            this.inputSize = msg.inputSize || 640;
+            this.isNmsFree = Boolean(msg.isNmsFree);
+            this.prepCanvas.width = this.inputSize;
+            this.prepCanvas.height = this.inputSize;
+            this.ready = true;
+            resolve();
+            return;
+          }
+          if (msg.type === 'init_error') {
+            this.ready = false;
+            this.loadingPromise = null;
+            reject(new Error(msg.error || 'Worker initialization failed'));
+            return;
+          }
+          if (msg.type === 'result') {
+            const p = this.pending.get(msg.id);
+            if (p) {
+              this.pending.delete(msg.id);
+              p.resolve({ decoded: msg.decoded, onnxLatencyMs: msg.onnxLatencyMs, isNmsFree: msg.isNmsFree });
+            }
+            return;
+          }
+          if (msg.type === 'infer_error') {
+            const p = this.pending.get(msg.id);
+            if (p) {
+              this.pending.delete(msg.id);
+              p.reject(new Error(msg.error || 'Worker inference error'));
+            }
+          }
+        };
 
-      this.inputName = session.inputNames[0] || 'images';
-      this.outputName = session.outputNames[0] || 'output0';
+        worker.onerror = (err) => {
+          this.ready = false;
+          this.loadingPromise = null;
+          reject(new Error(err.message || 'Worker failed to load'));
+        };
 
-      const inputMeta = (session as unknown as { inputMetadata?: Record<string, { dimensions?: number[] }> })
-        .inputMetadata?.[this.inputName];
-      const dims = inputMeta?.dimensions;
-      if (dims && dims.length === 4 && typeof dims[2] === 'number' && dims[2] > 0) {
-        this.inputSize = dims[2];
-        this.prepCanvas.width = this.inputSize;
-        this.prepCanvas.height = this.inputSize;
-        this.inputBuffer = new Float32Array(3 * this.inputSize * this.inputSize);
+        worker.postMessage({ type: 'init', modelUrl });
+      } catch (err) {
+        this.loadingPromise = null;
+        reject(err);
       }
+    });
 
-      const outMeta = (session as unknown as { outputMetadata?: Record<string, { dimensions?: number[] }> })
-        .outputMetadata?.[this.outputName];
-      const outDims = outMeta?.dimensions;
-      this.isNmsFree = Boolean(outDims && outDims.length === 3 && outDims[2] === 6);
-      this.session = session;
-    })();
-
-    try {
-      await this.loadingPromise;
-    } catch (err) {
-      this.loadingPromise = null;
-      throw err;
-    }
+    return this.loadingPromise;
   }
 
   public async detectVideoFrame(
     video: HTMLVideoElement,
-    confThresh = 0.2,
+    confThresh = 0.25,
     classNames: string[] = DEFAULT_CLASS_NAMES,
     iouThresh = 0.45
   ): Promise<ScanResult> {
-    if (!this.session) {
+    if (!this.ready || !this.worker) {
       await this.init();
     }
-    const session = this.session!;
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     const size = this.inputSize;
@@ -235,7 +207,7 @@ export class OnnxBrowserDetector {
 
     const imgData = this.prepCtx.getImageData(0, 0, size, size).data;
     const planeSize = size * size;
-    const buf = this.inputBuffer;
+    const buf = new Float32Array(3 * planeSize);
     const inv255 = 1 / 255;
 
     for (let i = 0, p = 0; i < planeSize; i++, p += 4) {
@@ -244,94 +216,20 @@ export class OnnxBrowserDetector {
       buf[2 * planeSize + i] = imgData[p + 2] * inv255;
     }
 
-    const inputTensor = new ort.Tensor('float32', buf, [1, 3, size, size]);
-    const tOrt0 = performance.now();
-    const results = await session.run({ [this.inputName]: inputTensor });
-    const onnxLatencyMs = Math.round((performance.now() - tOrt0) * 100) / 100;
+    const reqId = ++this.reqCounter;
+    const { decoded, onnxLatencyMs, isNmsFree } = await new Promise<{
+      decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }>;
+      onnxLatencyMs: number;
+      isNmsFree: boolean;
+    }>((resolve, reject) => {
+      this.pending.set(reqId, { resolve, reject });
+      this.worker!.postMessage(
+        { type: 'infer', id: reqId, buffer: buf.buffer, vw, vh, ratio, dw, dh, confThresh, iouThresh },
+        [buf.buffer]
+      );
+    });
 
-    const outTensor = results[this.outputName];
-    const data = outTensor.data as Float32Array;
-    const dims = outTensor.dims;
-
-    let decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }> = [];
-
-    if (dims.length === 3 && dims[2] === 6) {
-      this.isNmsFree = true;
-      const rows = dims[1];
-      for (let i = 0; i < rows; i++) {
-        const off = i * 6;
-        const conf = data[off + 4];
-        if (conf < confThresh) continue;
-
-        let x1Pad = data[off];
-        let y1Pad = data[off + 1];
-        let x2Pad = data[off + 2];
-        let y2Pad = data[off + 3];
-        if (Math.max(x2Pad, y2Pad) <= 1.5) {
-          x1Pad *= size;
-          y1Pad *= size;
-          x2Pad *= size;
-          y2Pad *= size;
-        }
-
-        const x1 = Math.max(0, Math.min(vw - 1, Math.round((x1Pad - dw) / ratio)));
-        const y1 = Math.max(0, Math.min(vh - 1, Math.round((y1Pad - dh) / ratio)));
-        const x2 = Math.max(x1 + 1, Math.min(vw, Math.round((x2Pad - dw) / ratio)));
-        const y2 = Math.max(y1 + 1, Math.min(vh, Math.round((y2Pad - dh) / ratio)));
-        decoded.push({
-          bbox: [x1, y1, x2 - x1, y2 - y1],
-          conf,
-          cid: Math.round(data[off + 5]),
-        });
-      }
-    } else if (dims.length === 3) {
-      const channelsFirst = dims[1] < dims[2];
-      const numBoxes = channelsFirst ? dims[2] : dims[1];
-      const numAttrs = channelsFirst ? dims[1] : dims[2];
-      const numClasses = numAttrs - 4;
-
-      const rawBoxes: [number, number, number, number][] = [];
-      const rawScores: number[] = [];
-      const rawCids: number[] = [];
-
-      for (let i = 0; i < numBoxes; i++) {
-        let bestCid = 0;
-        let bestScore = -Infinity;
-
-        for (let c = 0; c < numClasses; c++) {
-          const val = channelsFirst
-            ? data[(4 + c) * numBoxes + i]
-            : data[i * numAttrs + 4 + c];
-          if (val > bestScore) {
-            bestScore = val;
-            bestCid = c;
-          }
-        }
-
-        if (bestScore > 1 || bestScore < 0) {
-          bestScore = 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, bestScore))));
-        }
-        if (bestScore < confThresh) continue;
-
-        const cx = channelsFirst ? data[i] : data[i * numAttrs];
-        const cy = channelsFirst ? data[numBoxes + i] : data[i * numAttrs + 1];
-        const w = channelsFirst ? data[2 * numBoxes + i] : data[i * numAttrs + 2];
-        const h = channelsFirst ? data[3 * numBoxes + i] : data[i * numAttrs + 3];
-
-        const x1 = Math.max(0, Math.min(vw - 1, Math.round(((cx - w / 2) - dw) / ratio)));
-        const y1 = Math.max(0, Math.min(vh - 1, Math.round(((cy - h / 2) - dh) / ratio)));
-        const bw = Math.min(vw - x1, maxPositive(Math.round(w / ratio)));
-        const bh = Math.min(vh - y1, maxPositive(Math.round(h / ratio)));
-
-        rawBoxes.push([x1, y1, bw, bh]);
-        rawScores.push(bestScore);
-        rawCids.push(bestCid);
-      }
-
-      if (rawBoxes.length > 0) {
-        decoded = applyNMS(rawBoxes, rawScores, rawCids, iouThresh);
-      }
-    }
+    this.isNmsFree = isNmsFree;
 
     let tlCount = 0;
     let tsCount = 0;
@@ -377,11 +275,17 @@ export class OnnxBrowserDetector {
       onnx_latency_ms: onnxLatencyMs,
       latency_ms: totalMs,
       fps,
-      nms_free: this.isNmsFree,
+      nms_free: isNmsFree,
     };
   }
-}
 
-function maxPositive(val: number): number {
-  return val > 1 ? val : 1;
+  public dispose(): void {
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    this.ready = false;
+    this.loadingPromise = null;
+    this.pending.clear();
+  }
 }

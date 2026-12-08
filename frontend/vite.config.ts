@@ -8,12 +8,12 @@ export default defineConfig({
     viteStaticCopy({
       targets: [
         {
-          src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm',
+          src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.wasm',
           dest: 'ort-wasm',
           rename: { stripBase: true },
         },
         {
-          src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs',
+          src: 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs',
           dest: 'ort-wasm',
           rename: { stripBase: true },
         },

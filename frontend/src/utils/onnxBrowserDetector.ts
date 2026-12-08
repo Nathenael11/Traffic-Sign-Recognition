@@ -41,6 +41,7 @@ export interface ScanResult {
   latency_ms: number;
   fps: number;
   nms_free: boolean;
+  provider: 'webgpu' | 'wasm';
 }
 
 const SPECIAL_SIGN_LABELS: Record<string, string> = {
@@ -92,9 +93,21 @@ export class OnnxBrowserDetector {
   private ready = false;
   private inputSize = 640;
   private isNmsFree = false;
+  private provider: 'webgpu' | 'wasm' = 'wasm';
   private loadingPromise: Promise<void> | null = null;
   private reqCounter = 0;
-  private pending = new Map<number, { resolve: (v: { decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }>; onnxLatencyMs: number; isNmsFree: boolean }) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    number,
+    {
+      resolve: (v: {
+        decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }>;
+        onnxLatencyMs: number;
+        isNmsFree: boolean;
+        provider: 'webgpu' | 'wasm';
+      }) => void;
+      reject: (e: Error) => void;
+    }
+  >();
 
   private prepCanvas: HTMLCanvasElement;
   private prepCtx: CanvasRenderingContext2D;
@@ -118,7 +131,11 @@ export class OnnxBrowserDetector {
     return this.isNmsFree;
   }
 
-  public async init(modelUrl = '/models/best.onnx', onProgress?: (pct: number) => void): Promise<void> {
+  public getProvider(): 'webgpu' | 'wasm' {
+    return this.provider;
+  }
+
+  public async init(modelUrl = '/models/best.onnx', onProgress?: (pct: number) => void, modelVersion = ''): Promise<void> {
     if (this.ready) return;
     if (this.loadingPromise) return this.loadingPromise;
 
@@ -136,6 +153,7 @@ export class OnnxBrowserDetector {
           if (msg.type === 'ready') {
             this.inputSize = msg.inputSize || 640;
             this.isNmsFree = Boolean(msg.isNmsFree);
+            this.provider = msg.provider === 'webgpu' ? 'webgpu' : 'wasm';
             this.prepCanvas.width = this.inputSize;
             this.prepCanvas.height = this.inputSize;
             this.ready = true;
@@ -152,7 +170,12 @@ export class OnnxBrowserDetector {
             const p = this.pending.get(msg.id);
             if (p) {
               this.pending.delete(msg.id);
-              p.resolve({ decoded: msg.decoded, onnxLatencyMs: msg.onnxLatencyMs, isNmsFree: msg.isNmsFree });
+              p.resolve({
+                decoded: msg.decoded,
+                onnxLatencyMs: msg.onnxLatencyMs,
+                isNmsFree: msg.isNmsFree,
+                provider: msg.provider === 'webgpu' ? 'webgpu' : 'wasm',
+              });
             }
             return;
           }
@@ -171,7 +194,7 @@ export class OnnxBrowserDetector {
           reject(new Error(err.message || 'Worker failed to load'));
         };
 
-        worker.postMessage({ type: 'init', modelUrl });
+        worker.postMessage({ type: 'init', modelUrl, modelVersion });
       } catch (err) {
         this.loadingPromise = null;
         reject(err);
@@ -183,9 +206,11 @@ export class OnnxBrowserDetector {
 
   public async detectVideoFrame(
     video: HTMLVideoElement,
-    confThresh = 0.25,
+    confThresh = 0.15,
     classNames: string[] = DEFAULT_CLASS_NAMES,
-    iouThresh = 0.45
+    iouThresh = 0.45,
+    viewScale = 1.0,
+    lightConfThresh?: number
   ): Promise<ScanResult> {
     if (!this.ready || !this.worker) {
       await this.init();
@@ -195,9 +220,10 @@ export class OnnxBrowserDetector {
     const size = this.inputSize;
     const tStart = performance.now();
 
-    const ratio = Math.min(size / vw, size / vh);
-    const newW = Math.round(vw * ratio);
-    const newH = Math.round(vh * ratio);
+    const clampedScale = Math.max(0.25, Math.min(1.0, viewScale));
+    const ratio = Math.min(size / vw, size / vh) * clampedScale;
+    const newW = Math.max(1, Math.round(vw * ratio));
+    const newH = Math.max(1, Math.round(vh * ratio));
     const dw = (size - newW) / 2;
     const dh = (size - newH) / 2;
 
@@ -205,31 +231,43 @@ export class OnnxBrowserDetector {
     this.prepCtx.fillRect(0, 0, size, size);
     this.prepCtx.drawImage(video, 0, 0, vw, vh, Math.round(dw), Math.round(dh), newW, newH);
 
-    const imgData = this.prepCtx.getImageData(0, 0, size, size).data;
-    const planeSize = size * size;
-    const buf = new Float32Array(3 * planeSize);
-    const inv255 = 1 / 255;
+    // Transfer raw RGBA bytes (1.6 MB) to the worker where NCHW Float32 normalization uses a reusable buffer
+    const imgData = this.prepCtx.getImageData(0, 0, size, size);
+    const rgbaBuffer = imgData.data.buffer as ArrayBuffer;
 
-    for (let i = 0, p = 0; i < planeSize; i++, p += 4) {
-      buf[i] = imgData[p] * inv255;
-      buf[planeSize + i] = imgData[p + 1] * inv255;
-      buf[2 * planeSize + i] = imgData[p + 2] * inv255;
-    }
+    const lightIdx = classNames.findIndex((name) => name.toLowerCase().startsWith('traffic light'));
+    const lightStartCid = lightIdx >= 0 ? lightIdx : 63;
+    const effLightThresh = lightConfThresh ?? Math.min(confThresh, Math.max(0.1, confThresh * 0.6));
 
     const reqId = ++this.reqCounter;
-    const { decoded, onnxLatencyMs, isNmsFree } = await new Promise<{
+    const { decoded, onnxLatencyMs, isNmsFree, provider } = await new Promise<{
       decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }>;
       onnxLatencyMs: number;
       isNmsFree: boolean;
+      provider: 'webgpu' | 'wasm';
     }>((resolve, reject) => {
       this.pending.set(reqId, { resolve, reject });
       this.worker!.postMessage(
-        { type: 'infer', id: reqId, buffer: buf.buffer, vw, vh, ratio, dw, dh, confThresh, iouThresh },
-        [buf.buffer]
+        {
+          type: 'infer',
+          id: reqId,
+          rgbaBuffer,
+          vw,
+          vh,
+          ratio,
+          dw,
+          dh,
+          confThresh,
+          iouThresh,
+          lightConfThresh: effLightThresh,
+          lightStartCid,
+        },
+        [rgbaBuffer]
       );
     });
 
     this.isNmsFree = isNmsFree;
+    this.provider = provider;
 
     let tlCount = 0;
     let tsCount = 0;
@@ -276,6 +314,7 @@ export class OnnxBrowserDetector {
       latency_ms: totalMs,
       fps,
       nms_free: isNmsFree,
+      provider: this.provider,
     };
   }
 

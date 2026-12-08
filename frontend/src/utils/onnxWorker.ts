@@ -1,4 +1,4 @@
-import * as ort from 'onnxruntime-web/wasm';
+import * as ort from 'onnxruntime-web';
 
 const workerScope = self as unknown as {
   postMessage: (msg: unknown, transfer?: Transferable[]) => void;
@@ -10,6 +10,34 @@ let inputName = 'images';
 let outputName = 'output0';
 let inputSize = 640;
 let isNmsFree = false;
+let activeProvider: 'webgpu' | 'wasm' = 'wasm';
+let cachedModelUrl = '/models/best.onnx';
+let cachedModelVersion = '';
+let webgpuDisabled = false;
+let inputFloatBuf: Float32Array | null = null;
+
+// Precomputed uint8 [0..255] -> normalized float32 [0..1] lookup table
+const INV255_LUT = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  INV255_LUT[i] = i / 255;
+}
+
+function fillNchwFromRgba(rgba: Uint8Array, planeSize: number): Float32Array {
+  const needed = 3 * planeSize;
+  if (!inputFloatBuf || inputFloatBuf.length !== needed) {
+    inputFloatBuf = new Float32Array(needed);
+  }
+  const out = inputFloatBuf;
+  const gOff = planeSize;
+  const bOff = 2 * planeSize;
+
+  for (let i = 0, p = 0; i < planeSize; i++, p += 4) {
+    out[i] = INV255_LUT[rgba[p]];
+    out[gOff + i] = INV255_LUT[rgba[p + 1]];
+    out[bOff + i] = INV255_LUT[rgba[p + 2]];
+  }
+  return out;
+}
 
 function computeIoU(a: [number, number, number, number], b: [number, number, number, number]): number {
   const ax2 = a[0] + a[2];
@@ -56,20 +84,73 @@ function applyNMS(
   return kept;
 }
 
-async function fetchModelBytesWithCache(modelUrl: string): Promise<ArrayBuffer> {
+function pushDecodedRawBox(
+  cx: number,
+  cy: number,
+  w: number,
+  h: number,
+  score: number,
+  cid: number,
+  vw: number,
+  vh: number,
+  ratio: number,
+  dw: number,
+  dh: number,
+  rawBoxes: [number, number, number, number][],
+  rawScores: number[],
+  rawCids: number[]
+): void {
+  const x1 = Math.max(0, Math.min(vw - 1, Math.round(((cx - w / 2) - dw) / ratio)));
+  const y1 = Math.max(0, Math.min(vh - 1, Math.round(((cy - h / 2) - dh) / ratio)));
+  const x2 = Math.max(x1 + 1, Math.min(vw, Math.round(((cx + w / 2) - dw) / ratio)));
+  const y2 = Math.max(y1 + 1, Math.min(vh, Math.round(((cy + h / 2) - dh) / ratio)));
+
+  rawBoxes.push([x1, y1, x2 - x1, y2 - y1]);
+  rawScores.push(score);
+  rawCids.push(cid);
+}
+
+async function putModelCacheSafe(
+  cacheName: string,
+  modelUrl: string,
+  modelVersion: string,
+  buf: ArrayBuffer
+): Promise<void> {
+  try {
+    const cache = await caches.open(cacheName);
+    await cache.put(
+      modelUrl,
+      new Response(buf.slice(0), {
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Model-Version': modelVersion,
+        },
+      })
+    );
+  } catch {
+    // Ignore cache write errors in private or quota-restricted contexts
+  }
+}
+
+async function fetchModelBytesWithCache(modelUrl: string, modelVersion = ''): Promise<ArrayBuffer> {
   const cacheName = 'traffic-scanner-onnx-v1';
+  let staleCache = false;
   try {
     const cache = await caches.open(cacheName);
     const cached = await cache.match(modelUrl);
     if (cached && cached.ok) {
-      workerScope.postMessage({ type: 'progress', percent: 100, cached: true });
-      return await cached.arrayBuffer();
+      const cachedVer = cached.headers.get('X-Model-Version') || '';
+      if (!modelVersion || cachedVer === modelVersion) {
+        workerScope.postMessage({ type: 'progress', percent: 100, cached: true });
+        return await cached.arrayBuffer();
+      }
+      staleCache = true;
     }
   } catch {
     // Cache Storage unavailable in private mode; continue with network fetch
   }
 
-  const response = await fetch(modelUrl);
+  const response = await fetch(modelUrl, staleCache ? { cache: 'no-store' } : undefined);
   if (!response.ok) {
     throw new Error(`Failed to fetch model (${response.status})`);
   }
@@ -78,12 +159,7 @@ async function fetchModelBytesWithCache(modelUrl: string): Promise<ArrayBuffer> 
   if (!response.body || !total) {
     const buf = await response.arrayBuffer();
     workerScope.postMessage({ type: 'progress', percent: 100, cached: false });
-    try {
-      const cache = await caches.open(cacheName);
-      await cache.put(modelUrl, new Response(buf.slice(0), { headers: { 'Content-Type': 'application/octet-stream' } }));
-    } catch {
-      // ignore cache write failure
-    }
+    await putModelCacheSafe(cacheName, modelUrl, modelVersion, buf);
     return buf;
   }
 
@@ -113,51 +189,107 @@ async function fetchModelBytesWithCache(modelUrl: string): Promise<ArrayBuffer> 
     offset += chunk.length;
   }
 
-  try {
-    const cache = await caches.open(cacheName);
-    await cache.put(modelUrl, new Response(full.buffer.slice(0), { headers: { 'Content-Type': 'application/octet-stream' } }));
-  } catch {
-    // ignore cache write failure
-  }
-
+  await putModelCacheSafe(cacheName, modelUrl, modelVersion, full.buffer);
   workerScope.postMessage({ type: 'progress', percent: 100, cached: false });
   return full.buffer;
+}
+
+async function createBestSession(
+  modelBuffer: ArrayBuffer,
+  allowWebGpu: boolean
+): Promise<{ created: ort.InferenceSession; provider: 'webgpu' | 'wasm' }> {
+  const gpu = (navigator as unknown as {
+    gpu?: { requestAdapter?: () => Promise<unknown | null> };
+  })?.gpu;
+
+  if (allowWebGpu && !webgpuDisabled && gpu?.requestAdapter) {
+    try {
+      const adapter = await gpu.requestAdapter();
+      if (adapter) {
+        const created = await ort.InferenceSession.create(modelBuffer.slice(0), {
+          executionProviders: ['webgpu'],
+          graphOptimizationLevel: 'all',
+        });
+        return { created, provider: 'webgpu' };
+      }
+    } catch {
+      // WebGPU unavailable or model op unsupported on device GPU; fall through to WASM
+    }
+  }
+
+  const created = await ort.InferenceSession.create(modelBuffer, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+  });
+  return { created, provider: 'wasm' };
+}
+
+async function initializeSession(modelUrl: string, modelVersion: string, allowWebGpu: boolean): Promise<void> {
+  ort.env.wasm.wasmPaths = '/ort-wasm/';
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.proxy = false;
+
+  const modelBuffer = await fetchModelBytesWithCache(modelUrl, modelVersion);
+  const { created, provider } = await createBestSession(modelBuffer, allowWebGpu);
+
+  activeProvider = provider;
+  inputName = created.inputNames[0] || 'images';
+  outputName = created.outputNames[0] || 'output0';
+
+  const inputMeta = (created as unknown as { inputMetadata?: Record<string, { dimensions?: number[] }> })
+    .inputMetadata?.[inputName];
+  const dims = inputMeta?.dimensions;
+  if (dims && dims.length === 4 && typeof dims[2] === 'number' && dims[2] > 0) {
+    inputSize = dims[2];
+  }
+
+  const outMeta = (created as unknown as { outputMetadata?: Record<string, { dimensions?: number[] }> })
+    .outputMetadata?.[outputName];
+  const outDims = outMeta?.dimensions;
+  isNmsFree = Boolean(outDims && outDims.length === 3 && outDims[2] === 6);
+  session = created;
+}
+
+async function runModelOnce(inputArray: Float32Array): Promise<{
+  data: Float32Array;
+  dims: readonly number[];
+  onnxLatencyMs: number;
+}> {
+  const t0 = performance.now();
+  const inputTensor = new ort.Tensor('float32', inputArray, [1, 3, inputSize, inputSize]);
+  let results: ort.InferenceSession.ReturnType | null = null;
+  try {
+    results = await session!.run({ [inputName]: inputTensor });
+    const outTensor = results[outputName];
+    const data = (await outTensor.getData(true)) as Float32Array;
+    const dims = outTensor.dims;
+    const onnxLatencyMs = Math.round((performance.now() - t0) * 100) / 100;
+    return { data, dims, onnxLatencyMs };
+  } finally {
+    try {
+      inputTensor.dispose();
+      if (results) {
+        for (const key of Object.keys(results)) {
+          results[key]?.dispose();
+        }
+      }
+    } catch {
+      // Ignore cleanup errors on already-released tensors
+    }
+  }
 }
 
 workerScope.onmessage = async (ev: MessageEvent) => {
   const msg = ev.data;
 
   if (msg.type === 'init') {
+    cachedModelUrl = msg.modelUrl || '/models/best.onnx';
+    cachedModelVersion = msg.modelVersion || '';
     try {
       if (!session) {
-        ort.env.wasm.wasmPaths = '/ort-wasm/';
-        ort.env.wasm.numThreads = 1;
-        ort.env.wasm.proxy = false;
-
-        const modelBuffer = await fetchModelBytesWithCache(msg.modelUrl || '/models/best.onnx');
-        const created = await ort.InferenceSession.create(modelBuffer, {
-          executionProviders: ['wasm'],
-          graphOptimizationLevel: 'all',
-        });
-
-        inputName = created.inputNames[0] || 'images';
-        outputName = created.outputNames[0] || 'output0';
-
-        const inputMeta = (created as unknown as { inputMetadata?: Record<string, { dimensions?: number[] }> })
-          .inputMetadata?.[inputName];
-        const dims = inputMeta?.dimensions;
-        if (dims && dims.length === 4 && typeof dims[2] === 'number' && dims[2] > 0) {
-          inputSize = dims[2];
-        }
-
-        const outMeta = (created as unknown as { outputMetadata?: Record<string, { dimensions?: number[] }> })
-          .outputMetadata?.[outputName];
-        const outDims = outMeta?.dimensions;
-        isNmsFree = Boolean(outDims && outDims.length === 3 && outDims[2] === 6);
-        session = created;
+        await initializeSession(cachedModelUrl, cachedModelVersion, true);
       }
-
-      workerScope.postMessage({ type: 'ready', inputSize, isNmsFree });
+      workerScope.postMessage({ type: 'ready', inputSize, isNmsFree, provider: activeProvider });
     } catch (err) {
       workerScope.postMessage({
         type: 'init_error',
@@ -174,16 +306,46 @@ workerScope.onmessage = async (ev: MessageEvent) => {
     }
 
     try {
-      const t0 = performance.now();
-      const inputArray = new Float32Array(msg.buffer);
-      const inputTensor = new ort.Tensor('float32', inputArray, [1, 3, inputSize, inputSize]);
-      const results = await session.run({ [inputName]: inputTensor });
-      const onnxLatencyMs = Math.round((performance.now() - t0) * 100) / 100;
+      const planeSize = inputSize * inputSize;
+      const inputArray = msg.rgbaBuffer
+        ? fillNchwFromRgba(new Uint8Array(msg.rgbaBuffer), planeSize)
+        : new Float32Array(msg.buffer);
 
-      const outTensor = results[outputName];
-      const data = outTensor.data as Float32Array;
-      const dims = outTensor.dims;
-      const { vw, vh, ratio, dw, dh, confThresh, iouThresh } = msg;
+      let inferOut;
+      try {
+        inferOut = await runModelOnce(inputArray);
+      } catch (runErr) {
+        // Some mobile WebGPU drivers initialize cleanly yet fail mid-kernel on device GPU
+        if (activeProvider === 'webgpu' && !webgpuDisabled) {
+          webgpuDisabled = true;
+          try {
+            await session.release();
+          } catch {
+            // Ignore release errors on broken session
+          }
+          session = null;
+          await initializeSession(cachedModelUrl, cachedModelVersion, false);
+          inferOut = await runModelOnce(inputArray);
+        } else {
+          throw runErr;
+        }
+      }
+
+      const { data, dims, onnxLatencyMs } = inferOut;
+      const {
+        vw,
+        vh,
+        ratio,
+        dw,
+        dh,
+        confThresh,
+        iouThresh,
+        lightConfThresh,
+        lightStartCid = 63,
+      } = msg;
+
+      const effLightThresh = typeof lightConfThresh === 'number' ? lightConfThresh : confThresh;
+      const floorThresh = Math.min(confThresh, effLightThresh);
 
       let decoded: Array<{ bbox: [number, number, number, number]; conf: number; cid: number }> = [];
 
@@ -193,7 +355,11 @@ workerScope.onmessage = async (ev: MessageEvent) => {
         for (let i = 0; i < rows; i++) {
           const off = i * 6;
           const conf = data[off + 4];
-          if (conf < confThresh) continue;
+          if (conf < floorThresh) continue;
+
+          const cid = Math.round(data[off + 5]);
+          const reqThresh = cid >= lightStartCid ? effLightThresh : confThresh;
+          if (conf < reqThresh) continue;
 
           let x1Pad = data[off];
           let y1Pad = data[off + 1];
@@ -213,7 +379,7 @@ workerScope.onmessage = async (ev: MessageEvent) => {
           decoded.push({
             bbox: [x1, y1, x2 - x1, y2 - y1],
             conf,
-            cid: Math.round(data[off + 5]),
+            cid,
           });
         }
       } else if (dims.length === 3) {
@@ -226,38 +392,85 @@ workerScope.onmessage = async (ev: MessageEvent) => {
         const rawScores: number[] = [];
         const rawCids: number[] = [];
 
-        for (let i = 0; i < numBoxes; i++) {
-          let bestCid = 0;
-          let bestScore = -Infinity;
+        if (channelsFirst) {
+          const classBase = 4 * numBoxes;
+          for (let i = 0; i < numBoxes; i++) {
+            let bestCid = 0;
+            let bestScore = -Infinity;
+            let ptr = classBase + i;
 
-          for (let c = 0; c < numClasses; c++) {
-            const val = channelsFirst
-              ? data[(4 + c) * numBoxes + i]
-              : data[i * numAttrs + 4 + c];
-            if (val > bestScore) {
-              bestScore = val;
-              bestCid = c;
+            for (let c = 0; c < numClasses; c++, ptr += numBoxes) {
+              const val = data[ptr];
+              if (val > bestScore) {
+                bestScore = val;
+                bestCid = c;
+              }
             }
+
+            if (bestScore > 1 || bestScore < 0) {
+              bestScore = 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, bestScore))));
+            }
+            if (bestScore < floorThresh) continue;
+
+            const reqThresh = bestCid >= lightStartCid ? effLightThresh : confThresh;
+            if (bestScore < reqThresh) continue;
+
+            pushDecodedRawBox(
+              data[i],
+              data[numBoxes + i],
+              data[2 * numBoxes + i],
+              data[3 * numBoxes + i],
+              bestScore,
+              bestCid,
+              vw,
+              vh,
+              ratio,
+              dw,
+              dh,
+              rawBoxes,
+              rawScores,
+              rawCids
+            );
           }
+        } else {
+          for (let i = 0; i < numBoxes; i++) {
+            const rowBase = i * numAttrs;
+            let bestCid = 0;
+            let bestScore = -Infinity;
 
-          if (bestScore > 1 || bestScore < 0) {
-            bestScore = 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, bestScore))));
+            for (let c = 0; c < numClasses; c++) {
+              const val = data[rowBase + 4 + c];
+              if (val > bestScore) {
+                bestScore = val;
+                bestCid = c;
+              }
+            }
+
+            if (bestScore > 1 || bestScore < 0) {
+              bestScore = 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, bestScore))));
+            }
+            if (bestScore < floorThresh) continue;
+
+            const reqThresh = bestCid >= lightStartCid ? effLightThresh : confThresh;
+            if (bestScore < reqThresh) continue;
+
+            pushDecodedRawBox(
+              data[rowBase],
+              data[rowBase + 1],
+              data[rowBase + 2],
+              data[rowBase + 3],
+              bestScore,
+              bestCid,
+              vw,
+              vh,
+              ratio,
+              dw,
+              dh,
+              rawBoxes,
+              rawScores,
+              rawCids
+            );
           }
-          if (bestScore < confThresh) continue;
-
-          const cx = channelsFirst ? data[i] : data[i * numAttrs];
-          const cy = channelsFirst ? data[numBoxes + i] : data[i * numAttrs + 1];
-          const w = channelsFirst ? data[2 * numBoxes + i] : data[i * numAttrs + 2];
-          const h = channelsFirst ? data[3 * numBoxes + i] : data[i * numAttrs + 3];
-
-          const x1 = Math.max(0, Math.min(vw - 1, Math.round(((cx - w / 2) - dw) / ratio)));
-          const y1 = Math.max(0, Math.min(vh - 1, Math.round(((cy - h / 2) - dh) / ratio)));
-          const bw = Math.min(vw - x1, Math.max(1, Math.round(w / ratio)));
-          const bh = Math.min(vh - y1, Math.max(1, Math.round(h / ratio)));
-
-          rawBoxes.push([x1, y1, bw, bh]);
-          rawScores.push(bestScore);
-          rawCids.push(bestCid);
         }
 
         if (rawBoxes.length > 0) {
@@ -271,6 +484,7 @@ workerScope.onmessage = async (ev: MessageEvent) => {
         decoded,
         onnxLatencyMs,
         isNmsFree,
+        provider: activeProvider,
       });
     } catch (err) {
       workerScope.postMessage({

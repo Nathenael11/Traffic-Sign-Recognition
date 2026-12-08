@@ -79,15 +79,19 @@ def test_yolo26_nms_free_decoder_with_streetsignset_and_traffic_light():
     raw = np.zeros((1, 300, 6), dtype=np.float32)
     raw[0, 0] = [100.0, 120.0, 160.0, 200.0, 0.88, 63.0]  # Traffic light (Red)
     raw[0, 1] = [300.0, 180.0, 350.0, 230.0, 0.72, 8.0]   # forb_speed_over_50
+    raw[0, 2] = [210.0, 110.0, 240.0, 150.0, 0.13, 65.0]  # Traffic light (Green) within soft light floor
+    raw[0, 3] = [410.0, 110.0, 450.0, 150.0, 0.13, 8.0]   # Sign below 0.20 main threshold (filtered out)
 
     decoded = detector._decode_predictions(
         raw, orig_w=640, orig_h=480, ratio=1.0, dw=0.0, dh=80.0, conf_thresh=0.2, iou_thresh=0.45
     )
-    assert len(decoded) == 2
+    assert len(decoded) == 3
     assert decoded[0][2] == 63
     assert CLASS_NAMES[decoded[0][2]] == "Traffic light (Red)"
     assert decoded[1][2] == 8
     assert CLASS_NAMES[decoded[1][2]] == "forb_speed_over_50"
+    assert decoded[2][2] == 65
+    assert CLASS_NAMES[decoded[2][2]] == "Traffic light (Green)"
     assert format_sign_label(CLASS_NAMES[8]) == "Speed Limit 50 km/h"
 
 
@@ -110,9 +114,9 @@ def test_root_no_cache_header():
 def test_ort_wasm_assets_mime_types():
     dist_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist", "ort-wasm")
     if os.path.exists(dist_dir):
-        mjs_res = client.head("/ort-wasm/ort-wasm-simd-threaded.mjs")
+        mjs_res = client.head("/ort-wasm/ort-wasm-simd-threaded.jsep.mjs")
         assert mjs_res.status_code == 200
         assert "javascript" in mjs_res.headers.get("content-type", "")
-        wasm_res = client.head("/ort-wasm/ort-wasm-simd-threaded.wasm")
+        wasm_res = client.head("/ort-wasm/ort-wasm-simd-threaded.jsep.wasm")
         assert wasm_res.status_code == 200
         assert "wasm" in wasm_res.headers.get("content-type", "")

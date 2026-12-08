@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import mimetypes
@@ -47,6 +48,19 @@ async def add_cache_headers(request: Request, call_next):
 detector = GTSDBDetector(model_path=MODEL_PATH, metrics_path=METRICS_PATH)
 
 
+def _compute_model_version(path: str) -> str:
+    if not os.path.exists(path):
+        return "0"
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+MODEL_VERSION = _compute_model_version(MODEL_PATH)
+
+
 @app.get("/health")
 def health_check():
     return {
@@ -84,6 +98,7 @@ def get_model_info():
         }
 
     metrics_data["model_url"] = "/models/best.onnx"
+    metrics_data["model_version"] = MODEL_VERSION
     metrics_data["nms_free"] = detector.nms_free
     metrics_data["runtime_output_shape"] = list(detector.output_shape) if detector.output_shape else None
     metrics_data["active_classes"] = detector.active_classes
@@ -95,8 +110,9 @@ def get_model_info():
 @app.post("/api/predict/frame")
 async def predict_frame(
     file: UploadFile = File(...),
-    confidence: float = Query(0.20, ge=0.05, le=0.95),
-    include_image: bool = Query(False)
+    confidence: float = Query(0.15, ge=0.05, le=0.95),
+    include_image: bool = Query(False),
+    view_scale: float = Query(1.0, ge=0.25, le=1.0),
 ):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Invalid frame type. Expected image/*.")
@@ -104,7 +120,12 @@ async def predict_frame(
     try:
         contents = await file.read()
         image = Image.open(io.BytesIO(contents))
-        return detector.predict(image, conf_thresh=confidence, include_image=include_image)
+        return detector.predict(
+            image,
+            conf_thresh=confidence,
+            include_image=include_image,
+            view_scale=view_scale,
+        )
     except UnidentifiedImageError:
         raise HTTPException(status_code=400, detail="Corrupted or unreadable video frame.")
     except Exception as e:

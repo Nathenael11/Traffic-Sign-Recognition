@@ -170,13 +170,14 @@ class GTSDBDetector:
 
         print(f"[INFO] ONNX Session initialized from {self.model_path} (output={self.output_shape}, nms_free={self.nms_free}, classes={len(self.active_classes)})")
 
-    def letterbox(self, img, new_shape=(640, 640), color=(114, 114, 114)):
+    def letterbox(self, img, new_shape=(640, 640), color=(114, 114, 114), view_scale: float = 1.0):
         shape = img.shape[:2]
         if isinstance(new_shape, int):
             new_shape = (new_shape, new_shape)
 
-        r = min(new_shape[0] / shape[0], new_shape[1] / shape[1])
-        new_unpad = (int(round(shape[1] * r)), int(round(shape[0] * r)))
+        clamped_scale = max(0.25, min(1.0, float(view_scale)))
+        r = min(new_shape[0] / shape[0], new_shape[1] / shape[1]) * clamped_scale
+        new_unpad = (max(1, int(round(shape[1] * r))), max(1, int(round(shape[0] * r))))
         dw, dh = (new_shape[1] - new_unpad[0]) / 2.0, (new_shape[0] - new_unpad[1]) / 2.0
 
         if shape[::-1] != new_unpad:
@@ -209,12 +210,20 @@ class GTSDBDetector:
         if preds.ndim == 3:
             preds = preds[0]
 
+        light_thresh = min(conf_thresh, max(0.10, conf_thresh * 0.6))
+        floor_thresh = min(conf_thresh, light_thresh)
+
         # Format 1: YOLO26 End-to-End NMS-Free output -> (N, 6): [x1, y1, x2, y2, conf, class_id]
         if preds.ndim == 2 and preds.shape[1] == 6:
-            valid = preds[preds[:, 4] >= conf_thresh]
+            valid = preds[preds[:, 4] >= floor_thresh]
             results = []
             for row in valid:
                 x1_pad, y1_pad, x2_pad, y2_pad, conf, cid_raw = row
+                cid = int(round(float(cid_raw)))
+                req_thresh = light_thresh if cid >= TRAFFIC_LIGHT_START_ID else conf_thresh
+                if float(conf) < req_thresh:
+                    continue
+
                 if max(x2_pad, y2_pad) <= 1.5:
                     x1_pad *= self.img_size
                     y1_pad *= self.img_size
@@ -225,7 +234,7 @@ class GTSDBDetector:
                 y1 = max(0, min(orig_h - 1, int(round((y1_pad - dh) / ratio))))
                 x2 = max(x1 + 1, min(orig_w, int(round((x2_pad - dw) / ratio))))
                 y2 = max(y1 + 1, min(orig_h, int(round((y2_pad - dh) / ratio))))
-                results.append(([x1, y1, x2 - x1, y2 - y1], float(conf), int(round(float(cid_raw)))))
+                results.append(([x1, y1, x2 - x1, y2 - y1], float(conf), cid))
             return results
 
         # Format 2: Legacy anchor-free output -> (4+C, N) or (N, 4+C)
@@ -241,7 +250,7 @@ class GTSDBDetector:
 
         class_ids_all = np.argmax(scores_mat, axis=1)
         max_scores = scores_mat[np.arange(len(scores_mat)), class_ids_all]
-        keep = max_scores >= conf_thresh
+        keep = max_scores >= floor_thresh
         if not np.any(keep):
             return []
 
@@ -251,22 +260,38 @@ class GTSDBDetector:
 
         boxes, confidences, class_ids = [], [], []
         for (cx, cy, w, h), sc, cid in zip(kept_boxes, kept_scores, kept_cids):
+            cid_int = int(cid)
+            score_f = float(sc)
+            req_thresh = light_thresh if cid_int >= TRAFFIC_LIGHT_START_ID else conf_thresh
+            if score_f < req_thresh:
+                continue
+
             x1 = max(0, min(orig_w - 1, int(round(((cx - w / 2.0) - dw) / ratio))))
             y1 = max(0, min(orig_h - 1, int(round(((cy - h / 2.0) - dh) / ratio))))
-            bw = min(orig_w - x1, max(1, int(round(w / ratio))))
-            bh = min(orig_h - y1, max(1, int(round(h / ratio))))
-            boxes.append([x1, y1, bw, bh])
-            confidences.append(float(sc))
-            class_ids.append(int(cid))
+            x2 = max(x1 + 1, min(orig_w, int(round(((cx + w / 2.0) - dw) / ratio))))
+            y2 = max(y1 + 1, min(orig_h, int(round(((cy + h / 2.0) - dh) / ratio))))
+            boxes.append([x1, y1, x2 - x1, y2 - y1])
+            confidences.append(score_f)
+            class_ids.append(cid_int)
 
-        indices = cv2.dnn.NMSBoxes(boxes, confidences, conf_thresh, iou_thresh)
+        if not boxes:
+            return []
+
+        indices = cv2.dnn.NMSBoxes(boxes, confidences, floor_thresh, iou_thresh)
         if len(indices) == 0:
             return []
         if isinstance(indices, (tuple, np.ndarray)):
             indices = np.asarray(indices).flatten()
         return [(boxes[i], confidences[i], class_ids[i]) for i in indices]
 
-    def predict(self, img_input, conf_thresh: float = 0.20, iou_thresh: float = 0.45, include_image: bool = True):
+    def predict(
+        self,
+        img_input,
+        conf_thresh: float = 0.15,
+        iou_thresh: float = 0.45,
+        include_image: bool = True,
+        view_scale: float = 1.0,
+    ):
         if self.session is None:
             self._load_model()
             if self.session is None:
@@ -276,7 +301,7 @@ class GTSDBDetector:
         orig_h, orig_w = orig_bgr.shape[:2]
         t_start = time.perf_counter()
 
-        padded_img, ratio, (dw, dh) = self.letterbox(orig_bgr, (self.img_size, self.img_size))
+        padded_img, ratio, (dw, dh) = self.letterbox(orig_bgr, (self.img_size, self.img_size), view_scale=view_scale)
         rgb_img = cv2.cvtColor(padded_img, cv2.COLOR_BGR2RGB)
         input_tensor = np.expand_dims(np.transpose(rgb_img.astype(np.float32) / 255.0, (2, 0, 1)), axis=0)
 

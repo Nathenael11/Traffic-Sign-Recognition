@@ -1,38 +1,35 @@
-# Real-Time Traffic Sign & Traffic Light Live Scanner (YOLO26 + ONNX)
+# RoadVision Live — Real-Time Traffic Sign & Traffic Light Scanner (YOLO26N + ONNX)
 
 Live Web Demo: **[traffic-sign-recognition-b6cv.onrender.com](https://traffic-sign-recognition-b6cv.onrender.com)**  
-GitHub Repository: **[github.com/Nathenael11/Traffic-Sign-Recognition](https://github.com/Nathenael11/Traffic-Sign-Recognition)**  
+GitHub Repository: **[github.com/Nathenael11/Traffic-Sign-Recognition](https://github.com/Nathenael11/Traffic-Sign-Recognition)**
 
-Developed by **Nathenael Ermias & Group** (Haramaya University, Dept. of Computer Science)  
-📧 Email: [nathnaelermais@gamil.com](mailto:nathnaelermais@gamil.com)  
-🔗 LinkedIn: [Nathenael Ermias](https://www.linkedin.com/in/nathenael-ermias-753746428)
+Developed by **Nathenael Ermias & Group** (Haramaya University, Dept. of Computer Science)
 
 ---
 
 ## Overview
 
-This project is a lightweight, real-time live camera scanning web app that detects and classifies **63 international traffic sign classes** and **4 traffic light states** (`Red`, `Yellow`, `Green`, `Off`) directly from live video streams.
+A lightweight, mobile-ready live camera scanning web app that detects and classifies **63 international traffic sign classes** and **4 traffic light states** (`Red`, `Yellow`, `Green`, `Off`) in real time.
 
-### Key Architecture & Upgrades
-- **Best Industry Model (`YOLO26`)**: Uses **Ultralytics YOLO26 (`yolo26s.pt`)** featuring **STAL (Small-Target-Aware Label Assignment)** and **native End-to-End NMS-Free inference** `(1, 300, 6)` for tiny roadside signs and traffic lights.
-- **World-Class Combined Dataset (3,000 Real Training Images)**:
-  - **Traffic Signs (`63` Classes)**: [`AlessandroFerrante/StreetSignSet`](https://huggingface.co/datasets/AlessandroFerrante/StreetSignSet) (7,300+ multi-country road sign images; 2,200 stratified train / 400 val / 160 test).
-  - **Traffic Lights (`4` States)**: [`dronefreak/LISA-Traffic-Lights`](https://huggingface.co/datasets/dronefreak/LISA-Traffic-Lights) (43,000+ day & night driving frames) + [`mehmetkeremturkcan/traffic-lights-of-new-york`](https://huggingface.co/datasets/mehmetkeremturkcan/traffic-lights-of-new-york) (NYC street & pedestrian lights; ~950 train / ~180 val / 150 test).
-- **Live-Only Lightweight Scanning**: File/batch uploading was removed in favor of a focused live camera scanner supporting:
-  - **On-Device Browser Inference (`onnxruntime-web` WASM)**: Runs `best.onnx` directly inside the phone/laptop browser using a preallocated `640×640` tensor buffer with zero video upload bandwidth.
-  - **Light Cloud API Fallback**: Downscaled `640px` JSON-only frame API (`POST /api/predict/frame?include_image=false`).
-  - **Eco / Balanced / Max Scan Pacing** and mobile **Rear / Front Camera** switching.
-- **Traffic Light Status HUD**: Real-time `RED — STOP`, `YELLOW — CAUTION`, and `GREEN — GO` signal banners and color-coded overlays.
+### Key Architecture
+- **Fast End-to-End Model (`YOLO26N`)**: Uses **Ultralytics YOLO26 Nano (`yolo26n.pt`)** exported to **`9.93 MB` End-to-End NMS-Free ONNX `(1, 1000, 6)`** (**74.64% overall `mAP@0.5`**) for high-speed live inference.
+- **Multi-Source Multi-Scale Dataset (`6,490` Training Images / `896` Val / `500` Test)**:
+  - **Traffic Signs (`63` Classes)**: [`AlessandroFerrante/StreetSignSet`](https://huggingface.co/datasets/AlessandroFerrante/StreetSignSet) (`4,000` stratified training images covering international road signs).
+  - **Traffic Lights (`4` States — Far & Close-Up)**: Combined [`dronefreak/LISA-Traffic-Lights`](https://huggingface.co/datasets/dronefreak/LISA-Traffic-Lights), [`yangxue/S2TLD`](https://huggingface.co/datasets/yangxue/S2TLD) (`1080×1920` vertical street housings), and [`mehmetkeremturkcan/traffic-lights-of-new-york`](https://huggingface.co/datasets/mehmetkeremturkcan/traffic-lights-of-new-york) with jittered zoomed close-up crops.
+- **Zero-Lag Mobile Live Scanner**:
+  - Hardware-composited `<video>` preview with lightweight transparent bounding-box overlay and non-stacking sequential worker scanning.
+  - **On-Device Web Worker (`onnxruntime-web`)**: Automatic mobile-safe **SIMD WASM** on phones and benchmarked **WebGPU** (with `4.5s` watchdog fallback to WASM) on desktop, plus versioned Cache Storage support.
+  - **Light Cloud API Fallback**: Downscaled JSON-only frame detection (`POST /api/predict/frame?include_image=false`).
+  - **Traffic Light HUD & Voice Alerts**: Real-time `RED — STOP`, `YELLOW — CAUTION`, and `GREEN — GO` alerts with `Road 1x` / `Close-Up` / `Auto Scale` modes.
 
 ---
 
 ## Google Colab Training (`Traffic_Sign_Recognition_YOLO26.ipynb`)
 
-Open [`Traffic_Sign_Recognition_YOLO26.ipynb`](./Traffic_Sign_Recognition_YOLO26.ipynb) in Google Colab (**T4 GPU**) and click **Run all** — **no manual ZIP upload required**:
-1. Downloads `StreetSignSet` (63 sign classes) and balanced `LISA Traffic Lights` + `TLoNY` (Red/Yellow/Green/Off) directly from Hugging Face.
-2. Merges 3,000 real training images (`550` val, `310` test) across 67 classes.
-3. Trains `yolo26s.pt` (`epochs=60`, `imgsz=640`, `fliplr=0.0`).
-4. Exports simplified `best.onnx` and `model_metrics.json` for `models/`.
+Open [`Traffic_Sign_Recognition_YOLO26.ipynb`](./Traffic_Sign_Recognition_YOLO26.ipynb) in Google Colab (**T4 GPU**) and click **Runtime → Run all**:
+1. Downloads `StreetSignSet`, `LISA Traffic Lights`, `S2TLD (1080x1920)`, and `TLoNY` directly from Hugging Face.
+2. Merges `6,490` multi-scale training images across `67` classes.
+3. Trains `yolo26n.pt` (`epochs=55`, `imgsz=640`, `fliplr=0.0`) and exports NMS-free `best.onnx` + `model_metrics.json`.
 
 ---
 

@@ -194,26 +194,92 @@ async function fetchModelBytesWithCache(modelUrl: string, modelVersion = ''): Pr
   return full.buffer;
 }
 
+function readSessionMeta(created: ort.InferenceSession): {
+  inName: string;
+  outName: string;
+  inSize: number;
+  nmsFree: boolean;
+} {
+  const inName = created.inputNames[0] || 'images';
+  const outName = created.outputNames[0] || 'output0';
+  let inSize = 640;
+
+  const inputMeta = (created as unknown as { inputMetadata?: Record<string, { dimensions?: number[] }> })
+    .inputMetadata?.[inName];
+  const dims = inputMeta?.dimensions;
+  if (dims && dims.length === 4 && typeof dims[2] === 'number' && dims[2] > 0) {
+    inSize = dims[2];
+  }
+
+  const outMeta = (created as unknown as { outputMetadata?: Record<string, { dimensions?: number[] }> })
+    .outputMetadata?.[outName];
+  const outDims = outMeta?.dimensions;
+  const nmsFree = Boolean(outDims && outDims.length === 3 && outDims[2] === 6);
+  return { inName, outName, inSize, nmsFree };
+}
+
+async function warmupSession(sess: ort.InferenceSession, inName: string, outName: string, size: number, runs: number): Promise<number> {
+  const dummy = new Float32Array(3 * size * size);
+  let lastMs = 0;
+  for (let i = 0; i < runs; i++) {
+    const t0 = performance.now();
+    const tIn = new ort.Tensor('float32', dummy, [1, 3, size, size]);
+    let res: ort.InferenceSession.ReturnType | null = null;
+    try {
+      res = await sess.run({ [inName]: tIn });
+      await res[outName].getData(true);
+      lastMs = performance.now() - t0;
+    } finally {
+      try {
+        tIn.dispose();
+        if (res) {
+          for (const k of Object.keys(res)) res[k]?.dispose();
+        }
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+  return lastMs;
+}
+
 async function createBestSession(
   modelBuffer: ArrayBuffer,
-  allowWebGpu: boolean
+  backendPref: 'auto' | 'wasm' | 'webgpu'
 ): Promise<{ created: ort.InferenceSession; provider: 'webgpu' | 'wasm' }> {
+  const tryWebGpu = backendPref !== 'wasm' && !webgpuDisabled;
   const gpu = (navigator as unknown as {
     gpu?: { requestAdapter?: () => Promise<unknown | null> };
   })?.gpu;
 
-  if (allowWebGpu && !webgpuDisabled && gpu?.requestAdapter) {
+  if (tryWebGpu && gpu?.requestAdapter) {
+    let createdGpu: ort.InferenceSession | null = null;
     try {
       const adapter = await gpu.requestAdapter();
       if (adapter) {
-        const created = await ort.InferenceSession.create(modelBuffer.slice(0), {
+        createdGpu = await ort.InferenceSession.create(modelBuffer.slice(0), {
           executionProviders: ['webgpu'],
           graphOptimizationLevel: 'all',
         });
-        return { created, provider: 'webgpu' };
+        const meta = readSessionMeta(createdGpu);
+        // Compile shaders and measure steady-state frame #2; if slow in 'auto' mode, fall back cleanly to SIMD WASM
+        const steadyMs = await warmupSession(createdGpu, meta.inName, meta.outName, meta.inSize, 2);
+        if (backendPref === 'webgpu' || steadyMs <= 115) {
+          return { created: createdGpu, provider: 'webgpu' };
+        }
+        webgpuDisabled = true;
+        await createdGpu.release();
+        createdGpu = null;
       }
     } catch {
-      // WebGPU unavailable or model op unsupported on device GPU; fall through to WASM
+      webgpuDisabled = true;
+      if (createdGpu) {
+        try {
+          await createdGpu.release();
+        } catch {
+          // ignore release errors
+        }
+      }
     }
   }
 
@@ -221,32 +287,29 @@ async function createBestSession(
     executionProviders: ['wasm'],
     graphOptimizationLevel: 'all',
   });
+  const meta = readSessionMeta(created);
+  await warmupSession(created, meta.inName, meta.outName, meta.inSize, 1);
   return { created, provider: 'wasm' };
 }
 
-async function initializeSession(modelUrl: string, modelVersion: string, allowWebGpu: boolean): Promise<void> {
+async function initializeSession(
+  modelUrl: string,
+  modelVersion: string,
+  backendPref: 'auto' | 'wasm' | 'webgpu'
+): Promise<void> {
   ort.env.wasm.wasmPaths = '/ort-wasm/';
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
 
   const modelBuffer = await fetchModelBytesWithCache(modelUrl, modelVersion);
-  const { created, provider } = await createBestSession(modelBuffer, allowWebGpu);
+  const { created, provider } = await createBestSession(modelBuffer, backendPref);
+  const meta = readSessionMeta(created);
 
   activeProvider = provider;
-  inputName = created.inputNames[0] || 'images';
-  outputName = created.outputNames[0] || 'output0';
-
-  const inputMeta = (created as unknown as { inputMetadata?: Record<string, { dimensions?: number[] }> })
-    .inputMetadata?.[inputName];
-  const dims = inputMeta?.dimensions;
-  if (dims && dims.length === 4 && typeof dims[2] === 'number' && dims[2] > 0) {
-    inputSize = dims[2];
-  }
-
-  const outMeta = (created as unknown as { outputMetadata?: Record<string, { dimensions?: number[] }> })
-    .outputMetadata?.[outputName];
-  const outDims = outMeta?.dimensions;
-  isNmsFree = Boolean(outDims && outDims.length === 3 && outDims[2] === 6);
+  inputName = meta.inName;
+  outputName = meta.outName;
+  inputSize = meta.inSize;
+  isNmsFree = meta.nmsFree;
   session = created;
 }
 
@@ -285,9 +348,16 @@ workerScope.onmessage = async (ev: MessageEvent) => {
   if (msg.type === 'init') {
     cachedModelUrl = msg.modelUrl || '/models/best.onnx';
     cachedModelVersion = msg.modelVersion || '';
+    const requestedPref: 'auto' | 'wasm' | 'webgpu' = msg.backendPref || 'auto';
     try {
+      if (requestedPref === 'wasm') {
+        webgpuDisabled = true;
+      } else if (requestedPref === 'webgpu') {
+        webgpuDisabled = false;
+      }
+
       if (!session) {
-        await initializeSession(cachedModelUrl, cachedModelVersion, true);
+        await initializeSession(cachedModelUrl, cachedModelVersion, requestedPref);
       }
       workerScope.postMessage({ type: 'ready', inputSize, isNmsFree, provider: activeProvider });
     } catch (err) {
@@ -315,7 +385,6 @@ workerScope.onmessage = async (ev: MessageEvent) => {
       try {
         inferOut = await runModelOnce(inputArray);
       } catch (runErr) {
-        // Some mobile WebGPU drivers initialize cleanly yet fail mid-kernel on device GPU
         if (activeProvider === 'webgpu' && !webgpuDisabled) {
           webgpuDisabled = true;
           try {
@@ -324,7 +393,7 @@ workerScope.onmessage = async (ev: MessageEvent) => {
             // Ignore release errors on broken session
           }
           session = null;
-          await initializeSession(cachedModelUrl, cachedModelVersion, false);
+          await initializeSession(cachedModelUrl, cachedModelVersion, 'wasm');
           inferOut = await runModelOnce(inputArray);
         } else {
           throw runErr;

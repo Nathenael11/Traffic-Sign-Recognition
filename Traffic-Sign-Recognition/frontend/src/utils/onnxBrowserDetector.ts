@@ -19,6 +19,7 @@ export const DEFAULT_CLASS_NAMES: string[] = [
 ];
 
 export type SignalState = 'red' | 'yellow' | 'green' | 'off' | null;
+export type ExecutionMode = 'auto' | 'wasm' | 'webgpu';
 
 export interface DetectionItem {
   class_id: number;
@@ -61,6 +62,14 @@ const SPECIAL_SIGN_LABELS: Record<string, string> = {
   forb_u_turn: 'No U-Turn',
 };
 
+export function isLikelyMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)) {
+    return true;
+  }
+  return typeof window !== 'undefined' && navigator.maxTouchPoints > 1 && window.innerWidth <= 1024;
+}
+
 export function formatClassLabel(rawName: string): string {
   if (rawName.startsWith('forb_speed_over_')) {
     return `Speed Limit ${rawName.replace('forb_speed_over_', '')} km/h`;
@@ -88,12 +97,20 @@ function getTrafficLightState(rawName: string): SignalState {
   return 'off';
 }
 
+const INFER_WATCHDOG_MS = 4500;
+const INIT_WATCHDOG_MS = 45000;
+
 export class OnnxBrowserDetector {
   private worker: Worker | null = null;
   private ready = false;
   private inputSize = 640;
   private isNmsFree = false;
   private provider: 'webgpu' | 'wasm' = 'wasm';
+  private forcedWasm = false;
+  private lastModelUrl = '/models/best.onnx';
+  private lastModelVersion = '';
+  private lastBackendMode: ExecutionMode = 'auto';
+  private lastOnProgress?: (pct: number) => void;
   private loadingPromise: Promise<void> | null = null;
   private reqCounter = 0;
   private pending = new Map<
@@ -106,6 +123,7 @@ export class OnnxBrowserDetector {
         provider: 'webgpu' | 'wasm';
       }) => void;
       reject: (e: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
     }
   >();
 
@@ -116,7 +134,7 @@ export class OnnxBrowserDetector {
     this.prepCanvas = document.createElement('canvas');
     this.prepCanvas.width = this.inputSize;
     this.prepCanvas.height = this.inputSize;
-    const ctx = this.prepCanvas.getContext('2d', { willReadFrequently: true });
+    const ctx = this.prepCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
     if (!ctx) {
       throw new Error('Could not initialize 2D preprocessing canvas.');
     }
@@ -135,11 +153,38 @@ export class OnnxBrowserDetector {
     return this.provider;
   }
 
-  public async init(modelUrl = '/models/best.onnx', onProgress?: (pct: number) => void, modelVersion = ''): Promise<void> {
+  private resolveWorkerPref(backendMode: ExecutionMode): ExecutionMode {
+    if (this.forcedWasm) return 'wasm';
+    if (backendMode === 'auto') {
+      // Mobile GPUs frequently stall on WebGPU compute/TopK partitioning; use fast SIMD WASM by default on phones
+      return isLikelyMobileDevice() ? 'wasm' : 'auto';
+    }
+    return backendMode;
+  }
+
+  public async init(
+    modelUrl = this.lastModelUrl,
+    onProgress?: (pct: number) => void,
+    modelVersion = this.lastModelVersion,
+    backendMode: ExecutionMode = this.lastBackendMode
+  ): Promise<void> {
+    this.lastModelUrl = modelUrl;
+    this.lastModelVersion = modelVersion;
+    this.lastBackendMode = backendMode;
+    if (onProgress) this.lastOnProgress = onProgress;
+
     if (this.ready) return;
     if (this.loadingPromise) return this.loadingPromise;
 
+    const workerPref = this.resolveWorkerPref(backendMode);
+    const progressCb = onProgress || this.lastOnProgress;
+
     this.loadingPromise = new Promise<void>((resolve, reject) => {
+      const initTimer = setTimeout(() => {
+        this.dispose();
+        reject(new Error('Model initialization timed out'));
+      }, INIT_WATCHDOG_MS);
+
       try {
         const worker = new Worker(new URL('./onnxWorker.ts', import.meta.url), { type: 'module' });
         this.worker = worker;
@@ -147,10 +192,11 @@ export class OnnxBrowserDetector {
         worker.onmessage = (ev: MessageEvent) => {
           const msg = ev.data;
           if (msg.type === 'progress') {
-            if (onProgress) onProgress(msg.percent);
+            if (progressCb) progressCb(msg.percent);
             return;
           }
           if (msg.type === 'ready') {
+            clearTimeout(initTimer);
             this.inputSize = msg.inputSize || 640;
             this.isNmsFree = Boolean(msg.isNmsFree);
             this.provider = msg.provider === 'webgpu' ? 'webgpu' : 'wasm';
@@ -161,6 +207,7 @@ export class OnnxBrowserDetector {
             return;
           }
           if (msg.type === 'init_error') {
+            clearTimeout(initTimer);
             this.ready = false;
             this.loadingPromise = null;
             reject(new Error(msg.error || 'Worker initialization failed'));
@@ -169,6 +216,7 @@ export class OnnxBrowserDetector {
           if (msg.type === 'result') {
             const p = this.pending.get(msg.id);
             if (p) {
+              clearTimeout(p.timer);
               this.pending.delete(msg.id);
               p.resolve({
                 decoded: msg.decoded,
@@ -182,6 +230,7 @@ export class OnnxBrowserDetector {
           if (msg.type === 'infer_error') {
             const p = this.pending.get(msg.id);
             if (p) {
+              clearTimeout(p.timer);
               this.pending.delete(msg.id);
               p.reject(new Error(msg.error || 'Worker inference error'));
             }
@@ -189,19 +238,33 @@ export class OnnxBrowserDetector {
         };
 
         worker.onerror = (err) => {
+          clearTimeout(initTimer);
           this.ready = false;
           this.loadingPromise = null;
           reject(new Error(err.message || 'Worker failed to load'));
         };
 
-        worker.postMessage({ type: 'init', modelUrl, modelVersion });
+        worker.postMessage({ type: 'init', modelUrl, modelVersion, backendPref: workerPref });
       } catch (err) {
+        clearTimeout(initTimer);
         this.loadingPromise = null;
         reject(err);
       }
     });
 
     return this.loadingPromise;
+  }
+
+  public resetBackend(backendMode: ExecutionMode, forceWasm = false): void {
+    this.lastBackendMode = backendMode;
+    this.forcedWasm = forceWasm;
+    this.dispose();
+  }
+
+  private recoverStalledWorker(): void {
+    this.forcedWasm = true;
+    this.lastBackendMode = 'wasm';
+    this.dispose();
   }
 
   public async detectVideoFrame(
@@ -227,8 +290,10 @@ export class OnnxBrowserDetector {
     const dw = (size - newW) / 2;
     const dh = (size - newH) / 2;
 
-    this.prepCtx.fillStyle = '#727272';
-    this.prepCtx.fillRect(0, 0, size, size);
+    if (newW < size || newH < size) {
+      this.prepCtx.fillStyle = '#727272';
+      this.prepCtx.fillRect(0, 0, size, size);
+    }
     this.prepCtx.drawImage(video, 0, 0, vw, vh, Math.round(dw), Math.round(dh), newW, newH);
 
     // Transfer raw RGBA bytes (1.6 MB) to the worker where NCHW Float32 normalization uses a reusable buffer
@@ -246,7 +311,13 @@ export class OnnxBrowserDetector {
       isNmsFree: boolean;
       provider: 'webgpu' | 'wasm';
     }>((resolve, reject) => {
-      this.pending.set(reqId, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        this.recoverStalledWorker();
+        reject(new Error('Inference stalled on device GPU; switching to safe WASM mode.'));
+      }, INFER_WATCHDOG_MS);
+
+      this.pending.set(reqId, { resolve, reject, timer });
       this.worker!.postMessage(
         {
           type: 'infer',
@@ -319,12 +390,16 @@ export class OnnxBrowserDetector {
   }
 
   public dispose(): void {
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('Worker disposed'));
+    }
+    this.pending.clear();
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;
     }
     this.ready = false;
     this.loadingPromise = null;
-    this.pending.clear();
   }
 }

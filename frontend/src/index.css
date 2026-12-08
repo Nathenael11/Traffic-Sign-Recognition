@@ -106,14 +106,13 @@ body {
 }
 
 .glass-card {
-  background: var(--bg-card);
-  backdrop-filter: blur(14px);
+  background: rgba(13, 19, 31, 0.94);
   border: 1px solid var(--border-color);
   border-radius: 16px;
 }
 
 .dashcam-card {
-  background: var(--bg-card);
+  background: rgba(13, 19, 31, 0.95);
   border: 1px solid var(--border-color);
   border-radius: 18px;
   overflow: hidden;
@@ -123,7 +122,7 @@ body {
 .dashcam-viewport {
   position: relative;
   width: 100%;
-  min-height: 340px;
+  min-height: 300px;
   max-height: 62dvh;
   background: #04060a;
   display: flex;
@@ -132,11 +131,28 @@ body {
   overflow: hidden;
 }
 
-.dashcam-canvas {
+.dashcam-stage {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  max-width: 100%;
+  max-height: 62dvh;
+}
+
+.dashcam-video,
+.dashcam-overlay {
+  grid-area: 1 / 1;
   width: 100%;
   height: auto;
+  max-width: 100%;
   max-height: 62dvh;
   object-fit: contain;
+  display: block;
+}
+
+.dashcam-overlay {
+  pointer-events: none;
+  z-index: 4;
 }
 
 .dashcam-standby {
@@ -152,6 +168,7 @@ body {
   top: 0.7rem;
   left: 0.7rem;
   right: 0.7rem;
+  z-index: 10;
   display: flex;
   justify-content: space-between;
   align-items: center;

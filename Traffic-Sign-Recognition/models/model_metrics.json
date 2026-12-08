@@ -1,22 +1,22 @@
 {
   "author": "Abem Shewalem, Feneti Tefera, Kalkidan Getachew, Nathenael Ermias",
-  "dataset": "StreetSignSet (63 Traffic Signs) + LISA & TLoNY Traffic Lights (4 States)",
-  "train_images_count": 3000,
-  "val_images_count": 550,
-  "test_images_count": 310,
-  "model_architecture": "YOLO26S",
-  "nms_free": false,
+  "dataset": "StreetSignSet (4,000 Signs, 63 Classes) + LISA, S2TLD & TLoNY Multi-Scale Traffic Lights (4 States)",
+  "train_images_count": 6490,
+  "val_images_count": 896,
+  "test_images_count": 500,
+  "model_architecture": "YOLO26N",
+  "nms_free": true,
   "onnx_output_shape": [
     1,
-    71,
-    8400
+    1000,
+    6
   ],
-  "map50": 0.7308,
-  "map50_95": 0.6586,
-  "precision": 0.8101,
-  "recall": 0.6264,
-  "latency_ms": 293.71,
-  "fps": 3.4,
+  "map50": 0.7464,
+  "map50_95": 0.6458,
+  "precision": 0.7402,
+  "recall": 0.6514,
+  "latency_ms": 104.76,
+  "fps": 9.5,
   "onnx_exported": true,
   "class_count": 67,
   "classes": [
@@ -92,325 +92,325 @@
     "0": {
       "Class ID": 0,
       "Class Name": "prio_give_way",
-      "Train Count": 186,
-      "mAP@0.5": 0.9554
+      "Train Count": 315,
+      "mAP@0.5": 0.8269
     },
     "1": {
       "Class ID": 1,
       "Class Name": "prio_stop",
-      "Train Count": 130,
+      "Train Count": 200,
       "mAP@0.5": 1.0
     },
     "2": {
       "Class ID": 2,
       "Class Name": "prio_priority_road",
-      "Train Count": 65,
+      "Train Count": 101,
       "mAP@0.5": 1.0
     },
     "3": {
       "Class ID": 3,
       "Class Name": "forb_speed_over_5",
-      "Train Count": 44,
-      "mAP@0.5": 0.3333
+      "Train Count": 81,
+      "mAP@0.5": 0.0
     },
     "4": {
       "Class ID": 4,
       "Class Name": "forb_speed_over_10",
-      "Train Count": 33,
-      "mAP@0.5": 0.4449
+      "Train Count": 50,
+      "mAP@0.5": 1.0
     },
     "5": {
       "Class ID": 5,
       "Class Name": "forb_speed_over_20",
-      "Train Count": 28,
-      "mAP@0.5": 0.8488
+      "Train Count": 41,
+      "mAP@0.5": 0.35
     },
     "6": {
       "Class ID": 6,
       "Class Name": "forb_speed_over_30",
-      "Train Count": 133,
-      "mAP@0.5": 0.9236
+      "Train Count": 236,
+      "mAP@0.5": 0.7084
     },
     "7": {
       "Class ID": 7,
       "Class Name": "forb_speed_over_40",
-      "Train Count": 63,
-      "mAP@0.5": 0.9678
+      "Train Count": 98,
+      "mAP@0.5": 0.9525
     },
     "8": {
       "Class ID": 8,
       "Class Name": "forb_speed_over_50",
-      "Train Count": 89,
-      "mAP@0.5": 0.0385
+      "Train Count": 175,
+      "mAP@0.5": 0.8816
     },
     "9": {
       "Class ID": 9,
       "Class Name": "forb_speed_over_60",
-      "Train Count": 68,
-      "mAP@0.5": 0.8304
+      "Train Count": 132,
+      "mAP@0.5": 0.0667
     },
     "10": {
       "Class ID": 10,
       "Class Name": "forb_speed_over_70",
-      "Train Count": 107,
-      "mAP@0.5": 0.2525
+      "Train Count": 194,
+      "mAP@0.5": 1.0
     },
     "11": {
       "Class ID": 11,
       "Class Name": "forb_speed_over_80",
-      "Train Count": 91,
-      "mAP@0.5": 0.7681
+      "Train Count": 180,
+      "mAP@0.5": 0.7525
     },
     "12": {
       "Class ID": 12,
       "Class Name": "forb_speed_over_90",
-      "Train Count": 68,
-      "mAP@0.5": 0.5721
+      "Train Count": 125,
+      "mAP@0.5": 0.7589
     },
     "13": {
       "Class ID": 13,
       "Class Name": "forb_speed_over_100",
-      "Train Count": 48,
-      "mAP@0.5": 1.0
+      "Train Count": 102,
+      "mAP@0.5": 0.0
     },
     "14": {
       "Class ID": 14,
       "Class Name": "forb_speed_over_110",
-      "Train Count": 76,
-      "mAP@0.5": 0.4672
+      "Train Count": 145,
+      "mAP@0.5": 0.5267
     },
     "15": {
       "Class ID": 15,
       "Class Name": "forb_speed_over_120",
-      "Train Count": 41,
-      "mAP@0.5": 0.976
+      "Train Count": 60,
+      "mAP@0.5": 0.9594
     },
     "16": {
       "Class ID": 16,
       "Class Name": "forb_speed_over_130",
-      "Train Count": 34,
-      "mAP@0.5": 0.984
+      "Train Count": 44,
+      "mAP@0.5": 0.4484
     },
     "17": {
       "Class ID": 17,
       "Class Name": "forb_no_entry",
-      "Train Count": 104,
-      "mAP@0.5": 1.0
+      "Train Count": 178,
+      "mAP@0.5": 0.9579
     },
     "18": {
       "Class ID": 18,
       "Class Name": "forb_no_parking",
-      "Train Count": 77,
-      "mAP@0.5": 0.7436
+      "Train Count": 145,
+      "mAP@0.5": 0.8612
     },
     "19": {
       "Class ID": 19,
       "Class Name": "forb_no_stopping",
-      "Train Count": 143,
-      "mAP@0.5": 0.9386
+      "Train Count": 251,
+      "mAP@0.5": 1.0
     },
     "20": {
       "Class ID": 20,
       "Class Name": "forb_overtake_car",
-      "Train Count": 108,
-      "mAP@0.5": 1.0
+      "Train Count": 208,
+      "mAP@0.5": 0.7364
     },
     "21": {
       "Class ID": 21,
       "Class Name": "forb_overtake_trucks",
-      "Train Count": 87,
-      "mAP@0.5": 0.6818
+      "Train Count": 151,
+      "mAP@0.5": 0.8556
     },
     "22": {
       "Class ID": 22,
       "Class Name": "forb_trucks",
-      "Train Count": 27,
-      "mAP@0.5": 0.429
+      "Train Count": 32,
+      "mAP@0.5": 1.0
     },
     "23": {
       "Class ID": 23,
       "Class Name": "forb_turn_left",
-      "Train Count": 61,
-      "mAP@0.5": 1.0
+      "Train Count": 117,
+      "mAP@0.5": 0.0
     },
     "24": {
       "Class ID": 24,
       "Class Name": "forb_turn_right",
-      "Train Count": 61,
-      "mAP@0.5": 0.5038
+      "Train Count": 105,
+      "mAP@0.5": 0.0
     },
     "25": {
       "Class ID": 25,
       "Class Name": "forb_weight_over_3.5t",
-      "Train Count": 55,
-      "mAP@0.5": 0.505
+      "Train Count": 90,
+      "mAP@0.5": 0.0
     },
     "26": {
       "Class ID": 26,
       "Class Name": "forb_weight_over_7.5t",
-      "Train Count": 50,
-      "mAP@0.5": 0.7355
+      "Train Count": 75,
+      "mAP@0.5": 0.0
     },
     "27": {
       "Class ID": 27,
       "Class Name": "forb_u_turn",
-      "Train Count": 33,
-      "mAP@0.5": 1.0
+      "Train Count": 51,
+      "mAP@0.5": 0.0
     },
     "28": {
       "Class ID": 28,
       "Class Name": "info_bus_station",
-      "Train Count": 67,
-      "mAP@0.5": 1.0
+      "Train Count": 120,
+      "mAP@0.5": 0.0
     },
     "29": {
       "Class ID": 29,
       "Class Name": "info_crosswalk",
-      "Train Count": 196,
-      "mAP@0.5": 0.9307
+      "Train Count": 321,
+      "mAP@0.5": 0.9857
     },
     "30": {
       "Class ID": 30,
       "Class Name": "info_highway",
-      "Train Count": 47,
-      "mAP@0.5": 0.8432
+      "Train Count": 59,
+      "mAP@0.5": 0.4642
     },
     "31": {
       "Class ID": 31,
       "Class Name": "info_one_way",
-      "Train Count": 93,
-      "mAP@0.5": 0.6782
+      "Train Count": 166,
+      "mAP@0.5": 0.703
     },
     "32": {
       "Class ID": 32,
       "Class Name": "info_parking",
-      "Train Count": 93,
-      "mAP@0.5": 0.8653
+      "Train Count": 159,
+      "mAP@0.5": 0.5439
     },
     "33": {
       "Class ID": 33,
       "Class Name": "info_taxi_parking",
-      "Train Count": 27,
-      "mAP@0.5": 0.7778
+      "Train Count": 33,
+      "mAP@0.5": 0.0
     },
     "34": {
       "Class ID": 34,
       "Class Name": "warn_children",
-      "Train Count": 45,
-      "mAP@0.5": 0.0
+      "Train Count": 58,
+      "mAP@0.5": 0.5757
     },
     "35": {
       "Class ID": 35,
       "Class Name": "warn_construction",
-      "Train Count": 51,
-      "mAP@0.5": 0.5314
+      "Train Count": 93,
+      "mAP@0.5": 1.0
     },
     "36": {
       "Class ID": 36,
       "Class Name": "warn_crosswalk",
-      "Train Count": 73,
-      "mAP@0.5": 0.7525
+      "Train Count": 126,
+      "mAP@0.5": 1.0
     },
     "37": {
       "Class ID": 37,
       "Class Name": "warn_cyclists",
-      "Train Count": 37,
-      "mAP@0.5": 1.0
+      "Train Count": 57,
+      "mAP@0.5": 0.0
     },
     "38": {
       "Class ID": 38,
       "Class Name": "warn_left_curve",
-      "Train Count": 74,
-      "mAP@0.5": 0.6464
+      "Train Count": 166,
+      "mAP@0.5": 1.0
     },
     "39": {
       "Class ID": 39,
       "Class Name": "warn_right_curve",
-      "Train Count": 80,
-      "mAP@0.5": 0.1667
+      "Train Count": 180,
+      "mAP@0.5": 0.9307
     },
     "40": {
       "Class ID": 40,
       "Class Name": "warn_domestic_animals",
       "Train Count": 14,
-      "mAP@0.5": 0.6907
+      "mAP@0.5": 0.0
     },
     "41": {
       "Class ID": 41,
       "Class Name": "warn_other_dangers",
-      "Train Count": 34,
-      "mAP@0.5": 1.0
+      "Train Count": 56,
+      "mAP@0.5": 0.5859
     },
     "42": {
       "Class ID": 42,
       "Class Name": "warn_poor_road_surface",
-      "Train Count": 46,
-      "mAP@0.5": 0.8653
+      "Train Count": 65,
+      "mAP@0.5": 0.6063
     },
     "43": {
       "Class ID": 43,
       "Class Name": "warn_roundabout",
-      "Train Count": 55,
-      "mAP@0.5": 1.0
+      "Train Count": 101,
+      "mAP@0.5": 0.7265
     },
     "44": {
       "Class ID": 44,
       "Class Name": "warn_sharp_left_curve",
-      "Train Count": 35,
-      "mAP@0.5": 0.8233
+      "Train Count": 62,
+      "mAP@0.5": 0.6865
     },
     "45": {
       "Class ID": 45,
       "Class Name": "warn_sharp_right_curve",
-      "Train Count": 33,
-      "mAP@0.5": 0.8456
+      "Train Count": 48,
+      "mAP@0.5": 0.1
     },
     "46": {
       "Class ID": 46,
       "Class Name": "warn_slippery_road",
-      "Train Count": 42,
-      "mAP@0.5": 0.5175
+      "Train Count": 58,
+      "mAP@0.5": 0.6308
     },
     "47": {
       "Class ID": 47,
       "Class Name": "warn_hump",
-      "Train Count": 44,
-      "mAP@0.5": 0.5257
+      "Train Count": 79,
+      "mAP@0.5": 0.6287
     },
     "48": {
       "Class ID": 48,
       "Class Name": "warn_traffic_light",
-      "Train Count": 40,
-      "mAP@0.5": 0.4482
+      "Train Count": 63,
+      "mAP@0.5": 0.0
     },
     "49": {
       "Class ID": 49,
       "Class Name": "warn_tram",
-      "Train Count": 30,
+      "Train Count": 32,
       "mAP@0.5": 0.0
     },
     "50": {
       "Class ID": 50,
       "Class Name": "warn_two_way_traffic",
-      "Train Count": 29,
-      "mAP@0.5": 0.0
+      "Train Count": 47,
+      "mAP@0.5": 0.835
     },
     "51": {
       "Class ID": 51,
       "Class Name": "warn_wild_animals",
-      "Train Count": 41,
-      "mAP@0.5": 0.0
+      "Train Count": 69,
+      "mAP@0.5": 0.835
     },
     "52": {
       "Class ID": 52,
       "Class Name": "mand_bike_lane",
-      "Train Count": 26,
+      "Train Count": 31,
       "mAP@0.5": 0.0
     },
     "53": {
       "Class ID": 53,
       "Class Name": "mand_go_left",
-      "Train Count": 32,
+      "Train Count": 38,
       "mAP@0.5": 0.0
     },
     "54": {
@@ -422,73 +422,73 @@
     "55": {
       "Class ID": 55,
       "Class Name": "mand_go_right",
-      "Train Count": 72,
-      "mAP@0.5": 0.0
+      "Train Count": 118,
+      "mAP@0.5": 0.1111
     },
     "56": {
       "Class ID": 56,
       "Class Name": "mand_go_straight",
-      "Train Count": 59,
-      "mAP@0.5": 0.0
+      "Train Count": 100,
+      "mAP@0.5": 1.0
     },
     "57": {
       "Class ID": 57,
       "Class Name": "mand_go_straight_left",
-      "Train Count": 31,
+      "Train Count": 44,
       "mAP@0.5": 0.0
     },
     "58": {
       "Class ID": 58,
       "Class Name": "mand_go_straight_right",
-      "Train Count": 38,
-      "mAP@0.5": 0.0
+      "Train Count": 57,
+      "mAP@0.5": 1.0
     },
     "59": {
       "Class ID": 59,
       "Class Name": "mand_pass_left",
-      "Train Count": 59,
-      "mAP@0.5": 0.0
+      "Train Count": 88,
+      "mAP@0.5": 0.5984
     },
     "60": {
       "Class ID": 60,
       "Class Name": "mand_pass_left_right",
-      "Train Count": 84,
-      "mAP@0.5": 0.0
+      "Train Count": 116,
+      "mAP@0.5": 1.0
     },
     "61": {
       "Class ID": 61,
       "Class Name": "mand_pass_right",
-      "Train Count": 100,
-      "mAP@0.5": 0.0
+      "Train Count": 173,
+      "mAP@0.5": 0.7488
     },
     "62": {
       "Class ID": 62,
       "Class Name": "mand_roundabout",
-      "Train Count": 90,
-      "mAP@0.5": 0.0
+      "Train Count": 169,
+      "mAP@0.5": 0.8624
     },
     "63": {
       "Class ID": 63,
       "Class Name": "Traffic light (Red)",
-      "Train Count": 747,
-      "mAP@0.5": 0.0
+      "Train Count": 2108,
+      "mAP@0.5": 0.663
     },
     "64": {
       "Class ID": 64,
       "Class Name": "Traffic light (Yellow)",
-      "Train Count": 506,
-      "mAP@0.5": 0.0
+      "Train Count": 777,
+      "mAP@0.5": 0.5759
     },
     "65": {
       "Class ID": 65,
       "Class Name": "Traffic light (Green)",
-      "Train Count": 1176,
-      "mAP@0.5": 0.0
+      "Train Count": 2262,
+      "mAP@0.5": 0.5311
     },
     "66": {
       "Class ID": 66,
       "Class Name": "Traffic light (Off)",
-      "Train Count": 0,
+      "Train Count": 519,
       "mAP@0.5": 0.0
     }
   }

@@ -12,41 +12,90 @@ const SIGNAL_UI = {
     label: 'RED LIGHT — STOP',
     short: 'RED — STOP',
     color: '#ef4444',
-    bg: 'rgba(239, 68, 68, 0.22)',
-    border: 'rgba(239, 68, 68, 0.7)',
+    bg: 'rgba(239, 68, 68, 0.25)',
+    border: 'rgba(239, 68, 68, 0.78)',
   },
   yellow: {
     label: 'YELLOW LIGHT — CAUTION',
     short: 'YELLOW — CAUTION',
     color: '#fbbf24',
-    bg: 'rgba(251, 191, 36, 0.22)',
-    border: 'rgba(251, 191, 36, 0.7)',
+    bg: 'rgba(251, 191, 36, 0.24)',
+    border: 'rgba(251, 191, 36, 0.78)',
   },
   green: {
     label: 'GREEN LIGHT — GO',
     short: 'GREEN — GO',
     color: '#22c55e',
-    bg: 'rgba(34, 197, 94, 0.22)',
-    border: 'rgba(34, 197, 94, 0.7)',
+    bg: 'rgba(34, 197, 94, 0.24)',
+    border: 'rgba(34, 197, 94, 0.78)',
   },
   off: {
     label: 'TRAFFIC LIGHT (OFF)',
     short: 'LIGHT (OFF)',
     color: '#94a3b8',
-    bg: 'rgba(148, 163, 184, 0.2)',
-    border: 'rgba(148, 163, 184, 0.5)',
+    bg: 'rgba(148, 163, 184, 0.22)',
+    border: 'rgba(148, 163, 184, 0.55)',
   },
 };
+
+function drawDetectionsOverlay(canvas, vw, vh, detections) {
+  if (!canvas || !vw || !vh) return;
+  if (canvas.width !== vw || canvas.height !== vh) {
+    canvas.width = vw;
+    canvas.height = vh;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, vw, vh);
+  if (!detections || detections.length === 0) return;
+
+  const lineW = Math.max(2, Math.round(vw / 280));
+  const fontSize = Math.max(12, Math.round(vw / 46));
+  ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
+
+  for (const det of detections) {
+    const [x, y, w, h] = det.bbox;
+    const isLight = det.category === 'traffic_light';
+    const boxColor = isLight
+      ? (SIGNAL_UI[det.signal_state]?.color || '#94a3b8')
+      : '#38bdf8';
+
+    // Subtle fill + clean stroke
+    ctx.fillStyle = isLight ? `${boxColor}22` : 'rgba(56, 189, 248, 0.10)';
+    ctx.fillRect(x, y, w, h);
+
+    ctx.strokeStyle = boxColor;
+    ctx.lineWidth = lineW;
+    ctx.strokeRect(x, y, w, h);
+
+    const label = `${det.class_name} ${det.confidence_percent}`;
+    const textW = ctx.measureText(label).width;
+    const pillH = fontSize + 8;
+    const pillX = Math.max(0, Math.min(vw - textW - 12, x));
+    const pillY = y >= pillH + 4 ? y - pillH - 2 : Math.min(vh - pillH, y + 2);
+
+    ctx.fillStyle = 'rgba(7, 9, 14, 0.88)';
+    ctx.fillRect(pillX, pillY, textW + 10, pillH);
+    ctx.strokeStyle = boxColor;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(pillX, pillY, textW + 10, pillH);
+
+    ctx.fillStyle = boxColor;
+    ctx.fillText(label, pillX + 5, pillY + fontSize);
+  }
+}
 
 export default function App() {
   const [confidence, setConfidence] = useState(0.15);
   const [modelInfo, setModelInfo] = useState(null);
   const [showSpecsModal, setShowSpecsModal] = useState(false);
 
-  // Scanning engine ('local' = On-Device WebGPU/WASM Worker, 'cloud' = Light Cloud fallback)
-  const [scanEngine, setScanEngine] = useState('local');
+  // Engine mode: 'auto' (WASM on mobile / WebGPU-or-WASM on desktop) | 'wasm' (Force WASM) | 'cloud' (Render API)
+  const [engineMode, setEngineMode] = useState('auto');
   const [localProvider, setLocalProvider] = useState('wasm');
-  const [scaleMode, setScaleMode] = useState('auto'); // 'auto' | 'closeup' | 'road'
+  // YOLO26N is multi-scale trained so 'road' (1.0x) works directly at maximum FPS; 'closeup' / 'auto' remain 1 tap away
+  const [scaleMode, setScaleMode] = useState('road'); // 'road' | 'closeup' | 'auto'
   const [modelLoadPct, setModelLoadPct] = useState(0);
   const [localModelStatus, setLocalModelStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'fallback'
   const [voiceEnabled, setVoiceEnabled] = useState(false);
@@ -63,25 +112,22 @@ export default function App() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const cloudCanvasRef = useRef(null);
-  const renderLoopRef = useRef(null);
-  const latestDetectionsRef = useRef([]);
-  const isInferringRef = useRef(false);
-  const lastInferTimeRef = useRef(0);
   const lastSpokenMapRef = useRef({});
   const browserDetectorRef = useRef(null);
   const scanCycleRef = useRef(0);
   const preferCloseUpUntilRef = useRef(0);
   const cachedCloseUpLightsRef = useRef({ items: [], ts: 0 });
   const modelVersionRef = useRef('');
+  const modelUrlRef = useRef('/models/best.onnx');
 
   const confidenceRef = useRef(confidence);
-  const scanEngineRef = useRef(scanEngine);
+  const engineModeRef = useRef(engineMode);
   const scaleModeRef = useRef(scaleMode);
   const voiceEnabledRef = useRef(voiceEnabled);
   const classNamesRef = useRef(DEFAULT_CLASS_NAMES);
 
   useEffect(() => { confidenceRef.current = confidence; }, [confidence]);
-  useEffect(() => { scanEngineRef.current = scanEngine; }, [scanEngine]);
+  useEffect(() => { engineModeRef.current = engineMode; }, [engineMode]);
   useEffect(() => {
     scaleModeRef.current = scaleMode;
     preferCloseUpUntilRef.current = 0;
@@ -95,17 +141,18 @@ export default function App() {
       .then((data) => {
         setModelInfo(data);
         modelVersionRef.current = data.model_version || '';
+        modelUrlRef.current = data.model_url || '/models/best.onnx';
         const runtimeNames = data.active_classes || data.classes || data.supported_classes;
         if (Array.isArray(runtimeNames) && runtimeNames.length > 0) {
           classNamesRef.current = runtimeNames;
         }
-        if (scanEngineRef.current === 'local') {
-          ensureBrowserDetector(data.model_url, data.model_version || '');
+        if (engineModeRef.current !== 'cloud') {
+          ensureBrowserDetector(modelUrlRef.current, modelVersionRef.current, engineModeRef.current);
         }
       })
       .catch((err) => {
         console.error('Could not fetch model info:', err);
-        if (scanEngineRef.current === 'local') {
+        if (engineModeRef.current !== 'cloud') {
           ensureBrowserDetector();
         }
       });
@@ -122,7 +169,6 @@ export default function App() {
     if (!detections || detections.length === 0) return;
 
     const now = Date.now();
-    // Speak highest confidence detection not spoken in the last 4.5 seconds
     const sorted = [...detections].sort((a, b) => b.confidence - a.confidence);
     for (const det of sorted) {
       const last = lastSpokenMapRef.current[det.class_name] || 0;
@@ -141,7 +187,7 @@ export default function App() {
     }
   };
 
-  const ensureBrowserDetector = async (overrideUrl, overrideVersion) => {
+  const ensureBrowserDetector = async (overrideUrl, overrideVersion, modeOverride) => {
     if (!browserDetectorRef.current) {
       browserDetectorRef.current = new OnnxBrowserDetector();
     }
@@ -153,22 +199,22 @@ export default function App() {
 
     setLocalModelStatus('loading');
     try {
-      const modelUrl = overrideUrl || modelInfo?.model_url || '/models/best.onnx';
-      const modelVer = overrideVersion !== undefined ? overrideVersion : modelVersionRef.current;
-      await browserDetectorRef.current.init(modelUrl, (pct) => setModelLoadPct(pct), modelVer);
+      const targetUrl = overrideUrl || modelUrlRef.current || '/models/best.onnx';
+      const targetVer = overrideVersion !== undefined ? overrideVersion : modelVersionRef.current;
+      const targetMode = modeOverride || (engineModeRef.current === 'wasm' ? 'wasm' : 'auto');
+      await browserDetectorRef.current.init(targetUrl, (pct) => setModelLoadPct(pct), targetVer, targetMode);
       setLocalProvider(browserDetectorRef.current.getProvider());
       setLocalModelStatus('ready');
       return browserDetectorRef.current;
     } catch (err) {
       console.warn('Browser worker init failed, falling back to Cloud API:', err);
       setLocalModelStatus('fallback');
-      setScanEngine('cloud');
-      scanEngineRef.current = 'cloud';
+      setEngineMode('cloud');
+      engineModeRef.current = 'cloud';
       return null;
     }
   };
 
-  // Light Cloud API fallback with AbortController timeout so requests never stack
   const runCloudFrameScan = async (video, viewScale = 1.0) => {
     if (!cloudCanvasRef.current) {
       cloudCanvasRef.current = document.createElement('canvas');
@@ -236,8 +282,9 @@ export default function App() {
     try {
       let stream;
       try {
+        // 640x480 matches YOLO's 640px input cleanly while keeping mobile camera bandwidth lightweight
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 960 }, height: { ideal: 540 }, facingMode: facing },
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: facing },
           audio: false,
         });
       } catch {
@@ -251,7 +298,7 @@ export default function App() {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
         setCameraActive(true);
-        if (scanEngineRef.current === 'local') {
+        if (engineModeRef.current !== 'cloud') {
           ensureBrowserDetector();
         }
       }
@@ -267,13 +314,13 @@ export default function App() {
       videoRef.current.srcObject.getTracks().forEach((track) => track.stop());
       videoRef.current.srcObject = null;
     }
-    if (renderLoopRef.current) {
-      cancelAnimationFrame(renderLoopRef.current);
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
     }
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
-    latestDetectionsRef.current = [];
     scanCycleRef.current = 0;
     preferCloseUpUntilRef.current = 0;
     cachedCloseUpLightsRef.current = { items: [], ts: 0 };
@@ -290,148 +337,156 @@ export default function App() {
     }
   };
 
-  // Smooth 60 FPS video render + non-blocking worker inference
+  // Sequential non-stacking inference loop: native <video> renders 60 FPS hardware preview, overlay redraws only on result
   useEffect(() => {
     if (!cameraActive) return;
     let cancelled = false;
+    let missStreak = 0;
+    let lastShownDetections = [];
+    let lastShownSignal = null;
 
-    const tick = () => {
-      if (cancelled) return;
-      const video = videoRef.current;
-      const canvas = canvasRef.current;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-      if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
-        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-        }
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const runLoop = async () => {
+      while (!cancelled) {
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
 
-        for (const det of latestDetectionsRef.current) {
-          const [x, y, w, h] = det.bbox;
-          const isLight = det.category === 'traffic_light';
-          const boxColor = isLight
-            ? (SIGNAL_UI[det.signal_state]?.color || '#94a3b8')
-            : '#38bdf8';
-
-          ctx.strokeStyle = boxColor;
-          ctx.lineWidth = Math.max(2, Math.round(canvas.width / 300));
-          ctx.strokeRect(x, y, w, h);
-
-          const label = `${det.class_name} ${det.confidence_percent}`;
-          ctx.font = '700 14px Inter, sans-serif';
-          const textW = ctx.measureText(label).width;
-          const textY = Math.max(22, y - 6);
-          ctx.fillStyle = boxColor;
-          ctx.fillRect(x, textY - 17, textW + 10, 21);
-          ctx.fillStyle = '#07090e';
-          ctx.fillText(label, x + 5, textY - 2);
+        if (!video || !video.srcObject || video.readyState < 2 || video.videoWidth === 0) {
+          await sleep(60);
+          continue;
         }
 
         const now = performance.now();
-        if (!isInferringRef.current && now - lastInferTimeRef.current >= 12) {
-          isInferringRef.current = true;
-          lastInferTimeRef.current = now;
+        const mode = scaleModeRef.current;
+        let chosenScale = 1.0;
+        if (mode === 'closeup') {
+          chosenScale = 0.48;
+        } else if (mode === 'auto') {
+          const seq = scanCycleRef.current++;
+          chosenScale = preferCloseUpUntilRef.current > now
+            ? (seq % 3 === 0 ? 1.0 : 0.48)
+            : (seq % 3 === 2 ? 0.48 : 1.0);
+        }
 
-          const mode = scaleModeRef.current;
-          let chosenScale = 1.0;
-          if (mode === 'closeup') {
-            chosenScale = 0.48;
-          } else if (mode === 'auto') {
-            const seq = scanCycleRef.current++;
-            if (preferCloseUpUntilRef.current > now) {
-              chosenScale = seq % 3 === 0 ? 1.0 : 0.48;
-            } else {
-              chosenScale = seq % 3 === 2 ? 0.48 : 1.0;
+        let usedProvider = 'wasm';
+        try {
+          let result = null;
+          if (engineModeRef.current !== 'cloud') {
+            const det = await ensureBrowserDetector();
+            if (!cancelled && det && det.isReady()) {
+              result = await det.detectVideoFrame(
+                video,
+                confidenceRef.current,
+                classNamesRef.current,
+                0.45,
+                chosenScale
+              );
             }
+          } else {
+            result = await runCloudFrameScan(video, chosenScale);
           }
 
-          (async () => {
-            try {
-              let result = null;
-              if (scanEngineRef.current === 'local') {
-                const det = await ensureBrowserDetector();
-                if (det && det.isReady()) {
-                  result = await det.detectVideoFrame(
-                    video,
-                    confidenceRef.current,
-                    classNamesRef.current,
-                    0.45,
-                    chosenScale
-                  );
-                }
-              } else {
-                result = await runCloudFrameScan(video, chosenScale);
-              }
+          if (cancelled) break;
 
-              if (!cancelled && result) {
-                if (result.provider) {
-                  setLocalProvider(result.provider);
-                }
-
-                let finalDetections = result.detections;
-                let finalSignal = result.active_signal || null;
-
-                if (mode === 'auto') {
-                  const lights = result.detections.filter((d) => d.category === 'traffic_light');
-                  if (chosenScale < 0.9) {
-                    if (lights.length > 0) {
-                      cachedCloseUpLightsRef.current = { items: lights, ts: now };
-                      preferCloseUpUntilRef.current = now + 1800;
-                    } else {
-                      cachedCloseUpLightsRef.current = { items: [], ts: 0 };
-                    }
-                  } else if (lights.length > 0) {
-                    preferCloseUpUntilRef.current = 0;
-                    cachedCloseUpLightsRef.current = { items: [], ts: 0 };
-                  } else {
-                    const cachedLights = cachedCloseUpLightsRef.current;
-                    if (cachedLights.items.length > 0 && now - cachedLights.ts < 650) {
-                      finalDetections = [...result.detections, ...cachedLights.items];
-                      const bestLight = cachedLights.items.reduce(
-                        (best, cur) => (!best || cur.confidence > best.confidence ? cur : best),
-                        null
-                      );
-                      finalSignal = bestLight?.signal_state || null;
-                    }
-                  }
-                }
-
-                latestDetectionsRef.current = finalDetections;
-                setCameraDetections(finalDetections);
-                setActiveSignal(finalSignal);
-                setCameraLatency(Math.round(result.latency_ms));
-                setCameraFps(result.fps);
-                announceDetections(finalDetections);
-              }
-            } catch (err) {
-              console.error('Frame scan error:', err);
-            } finally {
-              isInferringRef.current = false;
+          if (result) {
+            if (result.provider) {
+              usedProvider = result.provider;
+              setLocalProvider(result.provider);
             }
-          })();
-        }
-      }
 
-      renderLoopRef.current = requestAnimationFrame(tick);
+            let finalDetections = result.detections;
+            let finalSignal = result.active_signal || null;
+
+            if (mode === 'auto') {
+              const lights = result.detections.filter((d) => d.category === 'traffic_light');
+              if (chosenScale < 0.9) {
+                if (lights.length > 0) {
+                  cachedCloseUpLightsRef.current = { items: lights, ts: now };
+                  preferCloseUpUntilRef.current = now + 1800;
+                } else {
+                  cachedCloseUpLightsRef.current = { items: [], ts: 0 };
+                }
+              } else if (lights.length > 0) {
+                preferCloseUpUntilRef.current = 0;
+                cachedCloseUpLightsRef.current = { items: [], ts: 0 };
+              } else {
+                const cachedLights = cachedCloseUpLightsRef.current;
+                if (cachedLights.items.length > 0 && now - cachedLights.ts < 650) {
+                  finalDetections = [...result.detections, ...cachedLights.items];
+                  const bestLight = cachedLights.items.reduce(
+                    (best, cur) => (!best || cur.confidence > best.confidence ? cur : best),
+                    null
+                  );
+                  finalSignal = bestLight?.signal_state || null;
+                }
+              }
+            }
+
+            // Hold detections across a single noisy drop frame to avoid flicker, clearing promptly after 2 empty frames
+            if (finalDetections.length > 0) {
+              missStreak = 0;
+              lastShownDetections = finalDetections;
+              lastShownSignal = finalSignal;
+            } else {
+              missStreak++;
+              if (missStreak < 2 && lastShownDetections.length > 0) {
+                finalDetections = lastShownDetections;
+                finalSignal = lastShownSignal;
+              } else {
+                lastShownDetections = [];
+                lastShownSignal = null;
+              }
+            }
+
+            drawDetectionsOverlay(canvas, video.videoWidth, video.videoHeight, finalDetections);
+            setCameraDetections(finalDetections);
+            setActiveSignal(finalSignal);
+            setCameraLatency(Math.round(result.latency_ms));
+            setCameraFps(result.fps);
+            announceDetections(finalDetections);
+          }
+        } catch (err) {
+          console.error('Frame scan error:', err);
+          if (!cancelled && browserDetectorRef.current && !browserDetectorRef.current.isReady()) {
+            setLocalProvider('wasm');
+          }
+        }
+
+        // Yield cleanly to mobile touch UI & hardware video compositor so the page never lags or freezes
+        const yieldMs = engineModeRef.current === 'cloud' ? 120 : (usedProvider === 'webgpu' ? 18 : 55);
+        await sleep(yieldMs);
+      }
     };
 
-    renderLoopRef.current = requestAnimationFrame(tick);
+    runLoop();
     return () => {
       cancelled = true;
-      if (renderLoopRef.current) cancelAnimationFrame(renderLoopRef.current);
     };
   }, [cameraActive]);
 
   const cycleScaleMode = () => {
-    setScaleMode((prev) => (prev === 'auto' ? 'closeup' : prev === 'closeup' ? 'road' : 'auto'));
+    setScaleMode((prev) => (prev === 'road' ? 'closeup' : prev === 'closeup' ? 'auto' : 'road'));
   };
 
-  const scaleLabel = scaleMode === 'auto' ? 'Scale: Auto' : scaleMode === 'closeup' ? 'Scale: Close-Up' : 'Scale: Road 1x';
-  const engineLabel = scanEngine === 'local'
-    ? (localModelStatus === 'ready' && localProvider === 'webgpu' ? 'WebGPU Fast' : 'On-Device')
-    : 'Cloud Fallback';
+  const cycleEngineMode = () => {
+    const next = engineMode === 'auto' ? 'wasm' : engineMode === 'wasm' ? 'cloud' : 'auto';
+    setEngineMode(next);
+    engineModeRef.current = next;
+
+    if (next !== 'cloud') {
+      if (!browserDetectorRef.current) {
+        browserDetectorRef.current = new OnnxBrowserDetector();
+      }
+      browserDetectorRef.current.resetBackend(next === 'wasm' ? 'wasm' : 'auto', next === 'wasm');
+      ensureBrowserDetector(modelUrlRef.current, modelVersionRef.current, next === 'wasm' ? 'wasm' : 'auto');
+    }
+  };
+
+  const scaleLabel = scaleMode === 'road' ? 'Road 1x' : scaleMode === 'closeup' ? 'Close-Up' : 'Auto Scale';
+  const engineLabel = engineMode === 'cloud'
+    ? 'Cloud API'
+    : (engineMode === 'wasm' ? 'WASM Safe' : (localProvider === 'webgpu' && localModelStatus === 'ready' ? 'Auto (WebGPU)' : 'Auto (WASM)'));
 
   const signalTheme = activeSignal ? SIGNAL_UI[activeSignal] : null;
   const trafficLights = cameraDetections.filter((d) => d.category === 'traffic_light');
@@ -440,7 +495,6 @@ export default function App() {
 
   return (
     <div className="mobile-app-shell">
-      {/* Compact Top App Bar */}
       <header className="compact-header">
         <div className="compact-header-inner">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
@@ -450,7 +504,7 @@ export default function App() {
             <div>
               <h1 className="compact-title">RoadVision Live</h1>
               <p className="compact-subtitle">
-                {modelInfo?.model_architecture || 'YOLO26S'} • 67 Signs &amp; Lights
+                {modelInfo?.model_architecture || 'YOLO26N'} • 67 Signs &amp; Lights
               </p>
             </div>
           </div>
@@ -466,25 +520,20 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Live Camera Viewport */}
       <main className="mobile-scanner-main">
         <div className="dashcam-card">
-          {/* Live Viewport Container */}
           <div className="dashcam-viewport">
-            <video ref={videoRef} playsInline muted style={{ display: 'none' }} />
-            <canvas
-              ref={canvasRef}
-              className="dashcam-canvas"
-              style={{ display: cameraActive ? 'block' : 'none' }}
-            />
+            <div className="dashcam-stage" style={{ display: cameraActive ? 'inline-grid' : 'none' }}>
+              <video ref={videoRef} playsInline muted className="dashcam-video" />
+              <canvas ref={canvasRef} className="dashcam-overlay" />
+            </div>
 
-            {/* Floating Top HUD Overlay */}
             <div className="hud-top-bar">
               <div
                 className="hud-signal-pill"
                 style={{
-                  background: signalTheme ? signalTheme.bg : 'rgba(7, 9, 14, 0.72)',
-                  borderColor: signalTheme ? signalTheme.border : 'rgba(255,255,255,0.16)',
+                  background: signalTheme ? signalTheme.bg : 'rgba(7, 9, 14, 0.78)',
+                  borderColor: signalTheme ? signalTheme.border : 'rgba(255,255,255,0.18)',
                 }}
               >
                 <span
@@ -507,12 +556,12 @@ export default function App() {
                 )}
                 {localModelStatus === 'loading' && (
                   <span className="hud-chip" style={{ borderColor: 'rgba(56,189,248,0.5)', color: '#38bdf8' }}>
-                    Caching AI {modelLoadPct}%
+                    Loading AI {modelLoadPct}%
                   </span>
                 )}
-                {localModelStatus === 'ready' && scanEngine === 'local' && (
+                {localModelStatus === 'ready' && engineMode !== 'cloud' && (
                   <span className="hud-chip" style={{ borderColor: 'rgba(52,211,153,0.45)', color: '#34d399' }}>
-                    {localProvider === 'webgpu' ? 'WebGPU Active' : 'WASM Ready'}
+                    {localProvider === 'webgpu' ? 'WebGPU Fast' : 'WASM Fast'}
                   </span>
                 )}
               </div>
@@ -520,12 +569,12 @@ export default function App() {
 
             {!cameraActive && (
               <div className="dashcam-standby">
-                <Camera size={52} color="#38bdf8" style={{ opacity: 0.7, marginBottom: '0.85rem' }} />
+                <Camera size={52} color="#38bdf8" style={{ opacity: 0.75, marginBottom: '0.85rem' }} />
                 <p style={{ fontSize: '1rem', fontWeight: 700, marginBottom: '0.35rem' }}>
                   Car &amp; Parking Live Scanner
                 </p>
-                <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', maxWidth: '300px', marginBottom: '1.25rem' }}>
-                  Uses your rear camera locally in your browser with zero lag or image uploads.
+                <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', maxWidth: '310px', marginBottom: '1.25rem' }}>
+                  Runs directly in your browser using YOLO26N with zero frame stacking or image uploads.
                 </p>
                 <button className="btn-primary" style={{ padding: '0.85rem 1.75rem', fontSize: '0.95rem' }} onClick={() => startCamera(cameraFacingMode)}>
                   <Play size={18} /> Start Live Scan
@@ -540,7 +589,6 @@ export default function App() {
             </div>
           )}
 
-          {/* Thumb-Friendly Bottom Action Dock */}
           <div className="dashcam-controls-dock">
             <div className="action-buttons-row">
               <button
@@ -568,9 +616,8 @@ export default function App() {
               </button>
             </div>
 
-            {/* Compact Slider & Engine Mode */}
             <div className="compact-settings-row">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flex: 1, minWidth: '180px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flex: 1, minWidth: '175px' }}>
                 <Sliders size={15} color="#38bdf8" />
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
                   Min Conf: <strong style={{ color: '#38bdf8' }}>{(confidence * 100).toFixed(0)}%</strong>
@@ -590,7 +637,7 @@ export default function App() {
                 <button
                   className="mode-mini-pill"
                   onClick={cycleScaleMode}
-                  title="Auto blends road scanning with close-up traffic light detection; switch to Close-Up for close desktop/parking checks"
+                  title="Road 1x gives top FPS; switch to Close-Up for macro screen tests or Auto Scale for mixed distances"
                 >
                   <ZoomIn size={14} color="#fbbf24" />
                   <span>{scaleLabel}</span>
@@ -598,10 +645,10 @@ export default function App() {
 
                 <button
                   className="mode-mini-pill"
-                  onClick={() => setScanEngine(scanEngine === 'local' ? 'cloud' : 'local')}
-                  title="On-Device Worker runs locally via WebGPU/WASM; Cloud API runs on Render server"
+                  onClick={cycleEngineMode}
+                  title="Auto uses SIMD WASM on phones and benchmarked WebGPU on desktop; WASM Safe forces WASM; Cloud API runs on server"
                 >
-                  {scanEngine === 'local' ? <Cpu size={14} color="#34d399" /> : <Cloud size={14} color="#38bdf8" />}
+                  {engineMode === 'cloud' ? <Cloud size={14} color="#38bdf8" /> : <Cpu size={14} color="#34d399" />}
                   <span>{engineLabel}</span>
                 </button>
               </div>
@@ -609,7 +656,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Live Detections Strip (Clean & Mobile Readable) */}
         <section className="detections-strip glass-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
             <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
@@ -651,7 +697,6 @@ export default function App() {
         </section>
       </main>
 
-      {/* Optional Slide-Over Modal for Instructor Model Specs */}
       {showSpecsModal && (
         <div className="modal-backdrop" onClick={() => setShowSpecsModal(false)}>
           <div className="modal-sheet glass-card" onClick={(e) => e.stopPropagation()}>
@@ -665,24 +710,24 @@ export default function App() {
             <div className="stats-grid" style={{ marginBottom: '1rem' }}>
               <div className="glass-card metric-card">
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Model</span>
-                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo?.model_architecture || 'YOLO26S'}</span>
+                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo?.model_architecture || 'YOLO26N'}</span>
               </div>
               <div className="glass-card metric-card">
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Train Images</span>
-                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo?.train_images_count || 3000}</span>
+                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo?.train_images_count || 6490}</span>
               </div>
               <div className="glass-card metric-card">
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>mAP@0.5</span>
-                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo ? `${(modelInfo.map50 * 100).toFixed(1)}%` : '73.1%'}</span>
+                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo ? `${(modelInfo.map50 * 100).toFixed(1)}%` : '74.6%'}</span>
               </div>
               <div className="glass-card metric-card">
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Precision</span>
-                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo ? `${(modelInfo.precision * 100).toFixed(1)}%` : '81.0%'}</span>
+                <span className="metric-value" style={{ fontSize: '1.35rem' }}>{modelInfo ? `${(modelInfo.precision * 100).toFixed(1)}%` : '74.0%'}</span>
               </div>
             </div>
 
             <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginBottom: '1rem', lineHeight: 1.5 }}>
-              Trained on <strong>StreetSignSet</strong> (63 sign classes) + <strong>LISA &amp; TLoNY Traffic Lights</strong> (Red, Yellow, Green, Off). Runs inside a background Web Worker using ONNX Runtime WebGPU (with automatic WASM SIMD fallback) and caches locally for fast offline-grade responsiveness in cars and parking lots.
+              Trained on <strong>StreetSignSet</strong> (4,000+ sign scenes, 63 classes) + <strong>LISA, S2TLD &amp; TLoNY Multi-Scale Traffic Lights</strong> (Red, Yellow, Green, Off). Runs smoothly in a background Web Worker (SIMD WASM on phones for zero GPU stalls; auto-benchmarked WebGPU on desktop) with offline Cache Storage support.
             </p>
 
             <h3 style={{ fontSize: '0.9rem', fontWeight: 700, marginBottom: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>

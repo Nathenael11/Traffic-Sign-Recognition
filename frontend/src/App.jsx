@@ -94,8 +94,8 @@ export default function App() {
   // Engine mode: 'auto' (WASM on mobile / WebGPU-or-WASM on desktop) | 'wasm' (Force WASM) | 'cloud' (Render API)
   const [engineMode, setEngineMode] = useState('auto');
   const [localProvider, setLocalProvider] = useState('wasm');
-  // YOLO26N is multi-scale trained so 'road' (1.0x) works directly at maximum FPS; 'closeup' / 'auto' remain 1 tap away
-  const [scaleMode, setScaleMode] = useState('road'); // 'road' | 'closeup' | 'auto'
+  // 'outdoor' blends 1x Wide + 2x HD Center Zoom for real-world street poles; 'zoom2x', 'road', and 'closeup' remain 1 tap away
+  const [scaleMode, setScaleMode] = useState('outdoor'); // 'outdoor' | 'zoom2x' | 'road' | 'closeup'
   const [modelLoadPct, setModelLoadPct] = useState(0);
   const [localModelStatus, setLocalModelStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'fallback'
   const [voiceEnabled, setVoiceEnabled] = useState(false);
@@ -115,8 +115,8 @@ export default function App() {
   const lastSpokenMapRef = useRef({});
   const browserDetectorRef = useRef(null);
   const scanCycleRef = useRef(0);
-  const preferCloseUpUntilRef = useRef(0);
-  const cachedCloseUpLightsRef = useRef({ items: [], ts: 0 });
+  const preferTeleUntilRef = useRef(0);
+  const cachedTeleDetsRef = useRef({ items: [], ts: 0 });
   const modelVersionRef = useRef('');
   const modelUrlRef = useRef('/models/best.onnx');
 
@@ -130,8 +130,8 @@ export default function App() {
   useEffect(() => { engineModeRef.current = engineMode; }, [engineMode]);
   useEffect(() => {
     scaleModeRef.current = scaleMode;
-    preferCloseUpUntilRef.current = 0;
-    cachedCloseUpLightsRef.current = { items: [], ts: 0 };
+    preferTeleUntilRef.current = 0;
+    cachedTeleDetsRef.current = { items: [], ts: 0 };
   }, [scaleMode]);
   useEffect(() => { voiceEnabledRef.current = voiceEnabled; }, [voiceEnabled]);
 
@@ -222,7 +222,7 @@ export default function App() {
     const offscreen = cloudCanvasRef.current;
     const vw = video.videoWidth;
     const vh = video.videoHeight;
-    const scale = Math.min(1, 640 / Math.max(vw, vh));
+    const scale = Math.min(1, 1280 / Math.max(vw, vh));
     const sw = Math.max(1, Math.round(vw * scale));
     const sh = Math.max(1, Math.round(vh * scale));
 
@@ -282,9 +282,9 @@ export default function App() {
     try {
       let stream;
       try {
-        // 640x480 matches YOLO's 640px input cleanly while keeping mobile camera bandwidth lightweight
+        // Request 720p HD so distant outdoor signs remain sharp for both 1x wide and 2x center zoom crops
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: facing },
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: facing },
           audio: false,
         });
       } catch {
@@ -292,6 +292,25 @@ export default function App() {
           video: { facingMode: facing },
           audio: false,
         });
+      }
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && typeof videoTrack.getCapabilities === 'function' && typeof videoTrack.applyConstraints === 'function') {
+        try {
+          const caps = videoTrack.getCapabilities();
+          const advanced = [];
+          if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+            advanced.push({ focusMode: 'continuous' });
+          }
+          if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+            advanced.push({ exposureMode: 'continuous' });
+          }
+          if (advanced.length > 0) {
+            await videoTrack.applyConstraints({ advanced });
+          }
+        } catch {
+          // Optional focus/exposure hints vary by browser/device
+        }
       }
 
       if (videoRef.current) {
@@ -322,8 +341,8 @@ export default function App() {
       window.speechSynthesis.cancel();
     }
     scanCycleRef.current = 0;
-    preferCloseUpUntilRef.current = 0;
-    cachedCloseUpLightsRef.current = { items: [], ts: 0 };
+    preferTeleUntilRef.current = 0;
+    cachedTeleDetsRef.current = { items: [], ts: 0 };
     setCameraDetections([]);
     setActiveSignal(null);
     setCameraActive(false);
@@ -360,13 +379,16 @@ export default function App() {
         const now = performance.now();
         const mode = scaleModeRef.current;
         let chosenScale = 1.0;
-        if (mode === 'closeup') {
+        if (mode === 'zoom2x') {
+          chosenScale = 2.0;
+        } else if (mode === 'closeup') {
           chosenScale = 0.48;
-        } else if (mode === 'auto') {
+        } else if (mode === 'outdoor') {
           const seq = scanCycleRef.current++;
-          chosenScale = preferCloseUpUntilRef.current > now
-            ? (seq % 3 === 0 ? 1.0 : 0.48)
-            : (seq % 3 === 2 ? 0.48 : 1.0);
+          // Alternate 1x Wide + 2x Telephoto Center Zoom cleanly; lock slightly on 2x when distant outdoor signs appear
+          chosenScale = preferTeleUntilRef.current > now
+            ? (seq % 3 === 0 ? 1.0 : 2.0)
+            : (seq % 2 === 1 ? 2.0 : 1.0);
         }
 
         let usedProvider = 'wasm';
@@ -398,26 +420,24 @@ export default function App() {
             let finalDetections = result.detections;
             let finalSignal = result.active_signal || null;
 
-            if (mode === 'auto') {
-              const lights = result.detections.filter((d) => d.category === 'traffic_light');
-              if (chosenScale < 0.9) {
-                if (lights.length > 0) {
-                  cachedCloseUpLightsRef.current = { items: lights, ts: now };
-                  preferCloseUpUntilRef.current = now + 1800;
+            if (mode === 'outdoor') {
+              if (chosenScale > 1.2) {
+                if (result.detections.length > 0) {
+                  cachedTeleDetsRef.current = { items: result.detections, ts: now };
+                  preferTeleUntilRef.current = now + 2000;
                 } else {
-                  cachedCloseUpLightsRef.current = { items: [], ts: 0 };
+                  cachedTeleDetsRef.current = { items: [], ts: 0 };
                 }
-              } else if (lights.length > 0) {
-                preferCloseUpUntilRef.current = 0;
-                cachedCloseUpLightsRef.current = { items: [], ts: 0 };
+              } else if (result.detections.length > 0) {
+                preferTeleUntilRef.current = 0;
+                cachedTeleDetsRef.current = { items: [], ts: 0 };
               } else {
-                const cachedLights = cachedCloseUpLightsRef.current;
-                if (cachedLights.items.length > 0 && now - cachedLights.ts < 650) {
-                  finalDetections = [...result.detections, ...cachedLights.items];
-                  const bestLight = cachedLights.items.reduce(
-                    (best, cur) => (!best || cur.confidence > best.confidence ? cur : best),
-                    null
-                  );
+                const cachedTele = cachedTeleDetsRef.current;
+                if (cachedTele.items.length > 0 && now - cachedTele.ts < 650) {
+                  finalDetections = cachedTele.items;
+                  const bestLight = cachedTele.items
+                    .filter((d) => d.category === 'traffic_light')
+                    .reduce((best, cur) => (!best || cur.confidence > best.confidence ? cur : best), null);
                   finalSignal = bestLight?.signal_state || null;
                 }
               }
@@ -466,7 +486,7 @@ export default function App() {
   }, [cameraActive]);
 
   const cycleScaleMode = () => {
-    setScaleMode((prev) => (prev === 'road' ? 'closeup' : prev === 'closeup' ? 'auto' : 'road'));
+    setScaleMode((prev) => (prev === 'outdoor' ? 'zoom2x' : prev === 'zoom2x' ? 'road' : prev === 'road' ? 'closeup' : 'outdoor'));
   };
 
   const cycleEngineMode = () => {
@@ -483,7 +503,13 @@ export default function App() {
     }
   };
 
-  const scaleLabel = scaleMode === 'road' ? 'Road 1x' : scaleMode === 'closeup' ? 'Close-Up' : 'Auto Scale';
+  const scaleLabel = scaleMode === 'outdoor'
+    ? 'Outdoor Auto'
+    : scaleMode === 'zoom2x'
+      ? '2× Zoom'
+      : scaleMode === 'road'
+        ? 'Wide 1x'
+        : 'Close-Up';
   const engineLabel = engineMode === 'cloud'
     ? 'Cloud API'
     : (engineMode === 'wasm' ? 'WASM Safe' : (localProvider === 'webgpu' && localModelStatus === 'ready' ? 'Auto (WebGPU)' : 'Auto (WASM)'));
@@ -525,6 +551,7 @@ export default function App() {
           <div className="dashcam-viewport">
             <div className="dashcam-stage" style={{ display: cameraActive ? 'inline-grid' : 'none' }}>
               <video ref={videoRef} playsInline muted className="dashcam-video" />
+              {scaleMode === 'zoom2x' && <div className="telephoto-reticle" />}
               <canvas ref={canvasRef} className="dashcam-overlay" />
             </div>
 
@@ -637,7 +664,7 @@ export default function App() {
                 <button
                   className="mode-mini-pill"
                   onClick={cycleScaleMode}
-                  title="Road 1x gives top FPS; switch to Close-Up for macro screen tests or Auto Scale for mixed distances"
+                  title="Outdoor Auto alternates Wide 1x + 2x HD Center Zoom for real street poles; 2x Zoom locks telephoto aim; Close-Up shrinks macro views"
                 >
                   <ZoomIn size={14} color="#fbbf24" />
                   <span>{scaleLabel}</span>

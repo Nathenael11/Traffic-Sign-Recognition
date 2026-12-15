@@ -188,6 +188,18 @@ class GTSDBDetector:
         img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color)
         return img, r, (dw, dh)
 
+    @staticmethod
+    def _extract_roi_crop(img, view_scale: float):
+        h, w = img.shape[:2]
+        zoom = max(0.25, min(3.0, float(view_scale)))
+        if zoom <= 1.0:
+            return img, 0, 0, zoom
+        cw = max(64, int(round(w / zoom)))
+        ch = max(64, int(round(h / zoom)))
+        sx = int(round((w - cw) / 2.0))
+        sy = int(round((h - ch) / 2.0))
+        return img[sy:sy + ch, sx:sx + cw], sx, sy, 1.0
+
     def _to_bgr_array(self, img_input):
         if isinstance(img_input, str):
             orig_bgr = cv2.imread(img_input)
@@ -301,7 +313,9 @@ class GTSDBDetector:
         orig_h, orig_w = orig_bgr.shape[:2]
         t_start = time.perf_counter()
 
-        padded_img, ratio, (dw, dh) = self.letterbox(orig_bgr, (self.img_size, self.img_size), view_scale=view_scale)
+        roi_bgr, roi_sx, roi_sy, eff_scale = self._extract_roi_crop(orig_bgr, view_scale)
+        roi_h, roi_w = roi_bgr.shape[:2]
+        padded_img, ratio, (dw, dh) = self.letterbox(roi_bgr, (self.img_size, self.img_size), view_scale=eff_scale)
         rgb_img = cv2.cvtColor(padded_img, cv2.COLOR_BGR2RGB)
         input_tensor = np.expand_dims(np.transpose(rgb_img.astype(np.float32) / 255.0, (2, 0, 1)), axis=0)
 
@@ -309,7 +323,9 @@ class GTSDBDetector:
         outputs = self.session.run(self.output_names, {self.input_name: input_tensor})
         onnx_latency_ms = round((time.perf_counter() - t_onnx_0) * 1000, 2)
 
-        decoded = self._decode_predictions(outputs[0], orig_w, orig_h, ratio, dw, dh, conf_thresh, iou_thresh)
+        decoded = self._decode_predictions(outputs[0], roi_w, roi_h, ratio, dw, dh, conf_thresh, iou_thresh)
+        if roi_sx or roi_sy:
+            decoded = [([bx + roi_sx, by + roi_sy, bw, bh], sc, cid) for (bx, by, bw, bh), sc, cid in decoded]
 
         detections = []
         traffic_light_count = 0

@@ -95,6 +95,13 @@ def test_yolo26_nms_free_decoder_with_streetsignset_and_traffic_light():
     assert format_sign_label(CLASS_NAMES[8]) == "Speed Limit 50 km/h"
 
 
+def test_telephoto_roi_crop_mapping():
+    dummy_hd = np.zeros((720, 1280, 3), dtype=np.uint8)
+    roi, sx, sy, eff_scale = detector._extract_roi_crop(dummy_hd, 2.0)
+    assert roi.shape[:2] == (360, 640)
+    assert (sx, sy, eff_scale) == (320, 180, 1.0)
+
+
 def test_models_static_mount():
     model_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "best.onnx")
     if os.path.exists(model_path):

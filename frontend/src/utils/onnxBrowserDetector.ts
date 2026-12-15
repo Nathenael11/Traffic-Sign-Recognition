@@ -283,10 +283,22 @@ export class OnnxBrowserDetector {
     const size = this.inputSize;
     const tStart = performance.now();
 
-    const clampedScale = Math.max(0.25, Math.min(1.0, viewScale));
-    const ratio = Math.min(size / vw, size / vh) * clampedScale;
-    const newW = Math.max(1, Math.round(vw * ratio));
-    const newH = Math.max(1, Math.round(vh * ratio));
+    const clampedScale = Math.max(0.4, Math.min(3.0, viewScale));
+    let sx = 0;
+    let sy = 0;
+    let sw = vw;
+    let sh = vh;
+    if (clampedScale > 1.0) {
+      sw = Math.max(64, Math.round(vw / clampedScale));
+      sh = Math.max(64, Math.round(vh / clampedScale));
+      sx = Math.round((vw - sw) / 2);
+      sy = Math.round((vh - sh) / 2);
+    }
+
+    const letterScale = clampedScale < 1.0 ? clampedScale : 1.0;
+    const ratio = Math.min(size / sw, size / sh) * letterScale;
+    const newW = Math.max(1, Math.round(sw * ratio));
+    const newH = Math.max(1, Math.round(sh * ratio));
     const dw = (size - newW) / 2;
     const dh = (size - newH) / 2;
 
@@ -294,7 +306,7 @@ export class OnnxBrowserDetector {
       this.prepCtx.fillStyle = '#727272';
       this.prepCtx.fillRect(0, 0, size, size);
     }
-    this.prepCtx.drawImage(video, 0, 0, vw, vh, Math.round(dw), Math.round(dh), newW, newH);
+    this.prepCtx.drawImage(video, sx, sy, sw, sh, Math.round(dw), Math.round(dh), newW, newH);
 
     // Transfer raw RGBA bytes (1.6 MB) to the worker where NCHW Float32 normalization uses a reusable buffer
     const imgData = this.prepCtx.getImageData(0, 0, size, size);
@@ -323,8 +335,8 @@ export class OnnxBrowserDetector {
           type: 'infer',
           id: reqId,
           rgbaBuffer,
-          vw,
-          vh,
+          vw: sw,
+          vh: sh,
           ratio,
           dw,
           dh,
@@ -360,6 +372,10 @@ export class OnnxBrowserDetector {
         tsCount++;
       }
 
+      const mappedBox: [number, number, number, number] = sx || sy
+        ? [bbox[0] + sx, bbox[1] + sy, bbox[2], bbox[3]]
+        : bbox;
+
       return {
         class_id: cid,
         raw_class_name: rawName,
@@ -368,7 +384,7 @@ export class OnnxBrowserDetector {
         signal_state: signalState,
         confidence: Math.round(conf * 10000) / 10000,
         confidence_percent: `${(conf * 100).toFixed(1)}%`,
-        bbox,
+        bbox: mappedBox,
       };
     });
 

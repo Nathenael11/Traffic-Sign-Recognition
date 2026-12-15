@@ -155,6 +155,17 @@ body {
   z-index: 4;
 }
 
+.telephoto-reticle {
+  grid-area: 1 / 1;
+  width: 50%;
+  height: 50%;
+  border: 1.5px dashed rgba(251, 191, 36, 0.72);
+  border-radius: 10px;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  z-index: 3;
+}
+
 .dashcam-standby {
   text-align: center;
   padding: 2.5rem 1.25rem;

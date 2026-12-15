@@ -112,7 +112,7 @@ async def predict_frame(
     file: UploadFile = File(...),
     confidence: float = Query(0.15, ge=0.05, le=0.95),
     include_image: bool = Query(False),
-    view_scale: float = Query(1.0, ge=0.25, le=1.0),
+    view_scale: float = Query(1.0, ge=0.25, le=3.0),
 ):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Invalid frame type. Expected image/*.")
